@@ -8,9 +8,13 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // ---------- 页面解析 ----------
@@ -100,18 +104,24 @@ type fakeSSO struct {
 	server   *httptest.Server
 	business string
 
-	mu           sync.Mutex
-	pollVersions []string
-	statuses     []string // 依次返回的扫码状态，用尽后返回最后一项
-	silent       bool     // /login 直接回 ticket（SSO 会话有效）
-	dologinMsg   string
-	dologinFail  int  // 前 N 次 dologin 返回「未就绪」（已扫码但微信侧尚未完成）
-	dologinOK    bool // dologin 是否已成功（成功后 SSO 会话即认证）
-	ticketViaGet bool // dologin 成功后 GET 登录页直接回 ticket（真实环境行为）
-	postRejects  bool // 表单提交被拒（CAS 重渲染登录页，HTTP 200）
-	ticket       string
-	activations  []string
-	postCalls    int // CAS webflow 表单提交次数
+	mu            sync.Mutex
+	pollVersions  []string
+	statuses      []string // 依次返回的扫码状态，用尽后返回最后一项
+	silent        bool     // /login 直接回 ticket（SSO 会话有效）
+	dologinMsg    string
+	dologinFail   int      // 前 N 次 dologin 返回「未就绪」（已扫码但微信侧尚未完成）
+	dologinOK     bool     // dologin 是否已成功（成功后 SSO 会话即认证）
+	dologinCalls  int      // dologin 调用次数（校验「已扫码未授权时不得收尾」）
+	pollCode      int      // 非 0 时 logincheck 直接返回该返回码（1013/1019）
+	pollCalls     int      // logincheck 调用次数（校验推送通道生效时不再轮询）
+	wsPush        []string // 推送通道依次下发的状态帧
+	wsHeartbeats  int      // 推送通道收到的心跳次数
+	socketEnabled bool     // 是否提供推送通道（关闭时握手 404，走轮询兜底）
+	ticketViaGet  bool     // dologin 成功后 GET 登录页直接回 ticket（真实环境行为）
+	postRejects   bool     // 表单提交被拒（CAS 重渲染登录页，HTTP 200）
+	ticket        string
+	activations   []string
+	postCalls     int // CAS webflow 表单提交次数
 }
 
 func newFakeSSO(t *testing.T, business string) *fakeSSO {
@@ -185,7 +195,14 @@ func newFakeSSO(t *testing.T, business string) *fakeSSO {
 	})
 	mux.HandleFunc("/user/wechat-applet/logincheck", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		f.pollCalls++
 		f.pollVersions = append(f.pollVersions, r.URL.Query().Get("version"))
+		if f.pollCode != 0 {
+			code := f.pollCode
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": code, "statusDesc": "参数错误"})
+			return
+		}
 		status := ""
 		if len(f.statuses) > 0 {
 			status = f.statuses[0]
@@ -202,6 +219,7 @@ func newFakeSSO(t *testing.T, business string) *fakeSSO {
 	})
 	mux.HandleFunc("/user/wechat-applet/dologin", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		f.dologinCalls++
 		msg := f.dologinMsg
 		fail := f.dologinFail > 0
 		if fail {
@@ -224,6 +242,52 @@ func newFakeSSO(t *testing.T, business string) *fakeSSO {
 		f.mu.Unlock()
 		_, _ = w.Write([]byte(`{"status":200,"data":true}`))
 	})
+	// 扫码状态推送通道：连接后先发一帧会话标识，再按 wsPush 依次推送状态帧。
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	mux.HandleFunc(scanSocketPath, func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		enabled := f.socketEnabled
+		f.mu.Unlock()
+		if !enabled {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if got := r.URL.Query().Get("type"); got != scanSocketType {
+			t.Errorf("socket type: %q", got)
+		}
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		f.mu.Lock()
+		pushes := append([]string(nil), f.wsPush...)
+		f.mu.Unlock()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"data":"sess-1"}`))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				if _, _, rerr := conn.ReadMessage(); rerr != nil {
+					return
+				}
+				f.mu.Lock()
+				f.wsHeartbeats++
+				f.mu.Unlock()
+			}
+		}()
+		for _, p := range pushes {
+			if werr := conn.WriteMessage(websocket.TextMessage, []byte(p)); werr != nil {
+				return
+			}
+		}
+		select {
+		case <-done:
+		case <-stop:
+		}
+	})
+
 	f.server = httptest.NewServer(mux)
 	t.Cleanup(f.server.Close)
 	return f
@@ -349,9 +413,6 @@ func pollUntilDone(t *testing.T, flow *LoginFlow) *LoginOutcome {
 
 func TestLoginQRSuccess(t *testing.T) {
 	biz, sso := fixture(t)
-	sso.mu.Lock()
-	sso.dologinFail = 1 // 第一拍（LOGINING）收尾未就绪，第二拍（LOGINED）成功
-	sso.mu.Unlock()
 	flow, outcome, err := NewLoginFlow(context.Background(), biz.server.URL, "")
 	if err != nil {
 		t.Fatalf("NewLoginFlow: %v", err)
@@ -444,13 +505,71 @@ func TestLoginMFA(t *testing.T) {
 	}
 }
 
-// 微信侧扫码即完成授权时，扫码状态可能停在 LOGINING 不推进到 LOGINED：
-// 已扫码后应主动尝试收尾（dologin），而不是死等 LOGINED。
-func TestLoginCompleteWhileStatusStuckLogining(t *testing.T) {
+// 已扫码但微信侧尚未完成授权（状态停在 LOGINING）时不能收尾：dologin 一旦发出
+// 就会消费掉本次扫码会话，手机上随后会报「二维码已过期」。
+func TestLoginLoginingDoesNotConsumeSession(t *testing.T) {
 	biz, sso := fixture(t)
 	sso.setStatuses("LOGINING") // 永远停在「已扫码」
+
+	flow, outcome, err := NewLoginFlow(context.Background(), biz.server.URL, "")
+	if err != nil {
+		t.Fatalf("NewLoginFlow: %v", err)
+	}
+	if !outcome.NeedQR {
+		t.Fatalf("want QR, got %+v", outcome)
+	}
+	for i := 0; i < 3; i++ {
+		status, final, perr := flow.PollScan(context.Background())
+		if perr != nil {
+			t.Fatalf("PollScan: %v", perr)
+		}
+		if final != nil {
+			t.Fatalf("LOGINING must not finish login, got %+v", final)
+		}
+		if status != ScanScanned {
+			t.Errorf("poll %d: status %v, want ScanScanned", i, status)
+		}
+	}
 	sso.mu.Lock()
-	sso.dologinFail = 1 // 首次收尾未就绪，下一拍成功
+	calls := sso.dologinCalls
+	sso.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("dologin called %d times while awaiting authorization, want 0", calls)
+	}
+}
+
+// logincheck 用 1013（参数错误）/1019（二维码错误）表示扫码会话已不存在：按过期处理，
+// 交由上层重新拉码，而不是当成「还没扫码」一直干等。
+func TestLoginExpiredOnServerCode(t *testing.T) {
+	for _, code := range []int{ssoCodeParamError, ssoCodeQRCodeError} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			biz, sso := fixture(t)
+			sso.mu.Lock()
+			sso.pollCode = code
+			sso.mu.Unlock()
+
+			flow, outcome, err := NewLoginFlow(context.Background(), biz.server.URL, "")
+			if err != nil {
+				t.Fatalf("NewLoginFlow: %v", err)
+			}
+			if !outcome.NeedQR {
+				t.Fatalf("want QR, got %+v", outcome)
+			}
+			_, _, err = flow.PollScan(context.Background())
+			var le *LoginError
+			if !errors.As(err, &le) || le.Kind != LoginErrQRExpired {
+				t.Fatalf("want QR expired, got %v", err)
+			}
+		})
+	}
+}
+
+// 推送通道可用时用它取状态：不再轮询 logincheck，LOGINED 到达即收尾。
+func TestLoginStatusViaSocket(t *testing.T) {
+	biz, sso := fixture(t)
+	sso.mu.Lock()
+	sso.socketEnabled = true
+	sso.wsPush = []string{`{"data":"LOGINING","status":200}`, `{"data":"LOGINED","status":200}`}
 	sso.mu.Unlock()
 
 	flow, outcome, err := NewLoginFlow(context.Background(), biz.server.URL, "")
@@ -460,9 +579,129 @@ func TestLoginCompleteWhileStatusStuckLogining(t *testing.T) {
 	if !outcome.NeedQR {
 		t.Fatalf("want QR, got %+v", outcome)
 	}
+	if flow.sock == nil {
+		t.Fatal("扫描推送通道未建立")
+	}
 	final := pollUntilDone(t, flow)
 	if !strings.Contains(final.Cookie, "jms_sessionid=sess-good") {
 		t.Errorf("cookie: %q", final.Cookie)
+	}
+	sso.mu.Lock()
+	polls, calls := sso.pollCalls, sso.dologinCalls
+	sso.mu.Unlock()
+	if polls != 0 {
+		t.Errorf("logincheck polled %d times with socket available, want 0", polls)
+	}
+	if calls != 1 {
+		t.Errorf("dologin calls: %d, want 1", calls)
+	}
+}
+
+// 推送通道回 invalid：二维码已被替换或过期。
+func TestLoginSocketInvalid(t *testing.T) {
+	biz, sso := fixture(t)
+	sso.mu.Lock()
+	sso.socketEnabled = true
+	sso.wsPush = []string{"invalid"}
+	sso.mu.Unlock()
+
+	flow, outcome, err := NewLoginFlow(context.Background(), biz.server.URL, "")
+	if err != nil {
+		t.Fatalf("NewLoginFlow: %v", err)
+	}
+	if !outcome.NeedQR {
+		t.Fatalf("want QR, got %+v", outcome)
+	}
+	var le *LoginError
+	for i := 0; i < 3 && err == nil; i++ {
+		_, _, err = flow.PollScan(context.Background())
+	}
+	if !errors.As(err, &le) || le.Kind != LoginErrQRExpired {
+		t.Fatalf("want QR expired, got %v", err)
+	}
+	sso.mu.Lock()
+	polls := sso.pollCalls
+	sso.mu.Unlock()
+	if polls != 0 {
+		t.Errorf("logincheck polled %d times with socket available, want 0", polls)
+	}
+}
+
+func TestScanPayloadStripsServiceNumberQuery(t *testing.T) {
+	cases := []struct {
+		content string
+		want    string
+	}{
+		{
+			content: "http://weixin.qq.com/q/02OVQmwXSRax_1d7_41HcO?key=11793e19c7c74e19bca3d0885679add8",
+			want:    "http://weixin.qq.com/q/02OVQmwXSRax_1d7_41HcO",
+		},
+		{content: "http://weixin.qq.com/q/02OVQmwXSRax", want: "http://weixin.qq.com/q/02OVQmwXSRax"},
+		{
+			content: "https://sso.zxxk.com/login?key=abc&type=qrcode-login",
+			want:    "https://sso.zxxk.com/login?key=abc&type=qrcode-login",
+		},
+	}
+	for _, c := range cases {
+		qr := &QRCode{Content: c.content}
+		if got := qr.ScanPayload(); got != c.want {
+			t.Errorf("ScanPayload(%q) = %q, want %q", c.content, got, c.want)
+		}
+	}
+}
+
+// 推送通道存在但一直静默（服务号二维码就是这种）：按节拍补 HTTP 轮询，状态从
+// logincheck 拿，不能干等推送。
+func TestLoginPollFallbackWhileSocketSilent(t *testing.T) {
+	biz, sso := fixture(t)
+	sso.mu.Lock()
+	sso.socketEnabled = true // 通道能连，但不推任何状态帧
+	sso.statuses = []string{"LOGINED"}
+	sso.mu.Unlock()
+
+	flow, outcome, err := NewLoginFlow(context.Background(), biz.server.URL, "")
+	if err != nil {
+		t.Fatalf("NewLoginFlow: %v", err)
+	}
+	if !outcome.NeedQR {
+		t.Fatalf("want QR, got %+v", outcome)
+	}
+	if flow.sock == nil {
+		t.Fatal("扫描推送通道未建立")
+	}
+	flow.lastPoll = time.Now().Add(-2 * scanPollFallbackInterval)
+
+	final := pollUntilDone(t, flow)
+	if !strings.Contains(final.Cookie, "jms_sessionid=sess-good") {
+		t.Errorf("cookie: %q", final.Cookie)
+	}
+	sso.mu.Lock()
+	polls := sso.pollCalls
+	sso.mu.Unlock()
+	if polls == 0 {
+		t.Error("推送静默时应补 HTTP 轮询，实际一次都没轮询")
+	}
+}
+
+func TestParseScanMessage(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want scanEvent
+	}{
+		{"valid", scanEventNone},
+		{"invalid", scanEventExpired},
+		{`{"data":"sess-1"}`, scanEventNone},
+		{`{"data":"LOGINING","status":200}`, scanEventLogining},
+		{`{"data":"LOGINED","status":200}`, scanEventLogined},
+		{`{"data":"QUIT_LOGIN","status":200}`, scanEventCancelled},
+		{`{"data":"ACCOUNT_BIND","status":200}`, scanEventAccountBind},
+		{`{"data":"EXPIRED","status":200}`, scanEventExpired},
+		{"garbage", scanEventNone},
+	}
+	for _, c := range cases {
+		if got := parseScanMessage([]byte(c.raw)); got != c.want {
+			t.Errorf("parseScanMessage(%q) = %v, want %v", c.raw, got, c.want)
+		}
 	}
 }
 

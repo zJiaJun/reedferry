@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // 登录流程（2026-11 实测）：JumpServer 已关闭账号密码登录，认证整体外抛给
@@ -36,6 +37,11 @@ const (
 	// redirectFormID 是 SSO 登录页上扫码换票用的表单（真机实测其提交体只有
 	// execution / flowId / _eventId 三个字段）。
 	redirectFormID = "redirectForm"
+
+	// SSO 接口返回码（sso 前端 lib-v1.js TLibSSO.codeNum 实测）。
+	ssoCodeSuccess     = 200
+	ssoCodeParamError  = 1013 // 参数错误：扫码会话已不存在
+	ssoCodeQRCodeError = 1019 // 二维码错误：当前二维码已失效
 
 	// SSO 扫码端点（sso.zxxk.com 前端 scan-code-*.js 实测）。
 	ssoQRContentPath = "/user/qrcode/qrcode-login/v2/content"
@@ -117,11 +123,34 @@ func (p *MFAPrompt) Describe() string {
 	return strings.Join(labels, " / ")
 }
 
-// QRCode 是待展示的扫码挑战：Content 为二维码承载的 URL，Token/Version 用于轮询。
+// QRCode 是待展示的扫码挑战：Content 为二维码承载的原始 URL（内含 key，用于
+// 订阅状态推送），Token/Version 用于轮询。
 type QRCode struct {
 	Content string
+	Key     string
 	Token   string
 	Version int
+}
+
+// channel 返回二维码所属通道名（仅用于调试日志，不带 key）。
+func (q *QRCode) channel() string {
+	if strings.HasPrefix(q.Content, "http://weixin.qq.com") {
+		return "服务号"
+	}
+	return "小程序"
+}
+
+// ScanPayload 返回应编码进二维码的内容。SSO 有两条扫码通道，content 形态不同：
+//   - 小程序码：`https://sso.zxxk.com/login?key=…&type=qrcode-login`，原样编码；
+//   - 服务号码：`http://weixin.qq.com/q/…?key=…`，只编码到 "?" 之前——带上查询串
+//     微信会判为无效二维码（SSO 前端对该形态同样截断后再渲染）。
+func (q *QRCode) ScanPayload() string {
+	if strings.HasPrefix(q.Content, "http://weixin.qq.com") {
+		if i := strings.Index(q.Content, "?"); i >= 0 {
+			return q.Content[:i]
+		}
+	}
+	return q.Content
 }
 
 // LoginOutcome 是登录一步的结果：NeedQR（待扫码）、NeedMFA（待 2FA 验证码），
@@ -164,12 +193,9 @@ type LoginFlow struct {
 
 	form url.Values // 当前页 hidden 表单字段（CAS webflow / MFA 提交用）
 	qr   *QRCode
-
-	// scanCompletes / scanPolls 记录「已扫码」后主动尝试收尾的次数与轮询拍数：
-	// 微信侧若在扫码时即完成授权，状态可能停在 LOGINING 不推进到 LOGINED，
-	// 不能只等状态，需按节拍主动试 dologin。
-	scanCompletes int
-	scanPolls     int
+	sock *scanSocket // 扫码状态推送通道（连不上时退回轮询）
+	// lastPoll 是上一次 HTTP 轮询的时间：推送通道静默时按节拍补一次轮询。
+	lastPoll time.Time
 }
 
 // NewLoginFlow 打开登录链路，推进到「待扫码」或「已完成」为止。
@@ -223,6 +249,9 @@ func NewLoginFlow(ctx context.Context, host, ssoCookie string) (*LoginFlow, *Log
 	if err != nil {
 		return nil, nil, err
 	}
+	if outcome.NeedQR {
+		f.openScanSocket(ctx) // 推送通道可选：连不上就退回轮询
+	}
 	return f, outcome, nil
 }
 
@@ -232,12 +261,18 @@ func (f *LoginFlow) QR() *QRCode { return f.qr }
 // Service 返回本次登录的 service 参数（业务侧 CAS 回调地址）。
 func (f *LoginFlow) Service() string { return f.service }
 
-// RefreshQR 重新拉取二维码内容（同一扫码会话内刷新，令牌不变）。
+// RefreshQR 重新拉取二维码内容（同一扫码会话内刷新，令牌不变）：旧二维码随之
+// 作废，推送通道要重新订阅到新 key 上。
 func (f *LoginFlow) RefreshQR(ctx context.Context) error {
 	if f.qr == nil {
 		return errors.New("当前没有待刷新的二维码")
 	}
-	return f.loadQR(ctx, f.qr.Token)
+	f.closeScanSocket()
+	if err := f.loadQR(ctx, f.qr.Token); err != nil {
+		return err
+	}
+	f.openScanSocket(ctx)
+	return nil
 }
 
 // openSSO 打开 SSO 登录页：会话仍有效时直接换票完成；否则解析页面拉取二维码。
@@ -249,6 +284,7 @@ func (f *LoginFlow) openSSO(ctx context.Context) (*LoginOutcome, error) {
 	switch resp.StatusCode {
 	case http.StatusOK:
 		page := string(raw)
+		dumpLoginPage(raw)
 		token := extractQRToken(page)
 		if token == "" {
 			return nil, errors.New("统一认证登录页未找到扫码令牌（页面结构变化？），请改用浏览器登录后复制 Cookie")
@@ -294,23 +330,78 @@ func (f *LoginFlow) loadQR(ctx context.Context, token string) error {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return fmt.Errorf("解析二维码响应失败：%w", err)
 	}
-	if body.Status != http.StatusOK || body.Data.Content == "" {
+	if body.Status != ssoCodeSuccess || body.Data.Content == "" {
 		return fmt.Errorf("获取登录二维码失败：请稍后重试（服务端返回 %d）", body.Status)
 	}
 	f.qr = &QRCode{
 		Content: body.Data.Content,
+		Key:     qrKeyFromContent(body.Data.Content),
 		Token:   body.Data.QueryToken.Token,
 		Version: body.Data.QueryToken.Version,
 	}
+	traceNote("二维码通道=%s", f.qr.channel())
 	return nil
 }
 
-// PollScan 轮询一次扫码状态：done 非空表示换票完成，err 为致命错误；
-// 否则返回中间状态供 UI 提示。调用方按 scanPollInterval 节拍反复调用。
+// qrKeyFromContent 取二维码 URL 上的 key（推送通道用它订阅状态，前端同款取法）。
+func qrKeyFromContent(content string) string {
+	u, err := url.Parse(content)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("key")
+}
+
+// PollScan 取一次扫码状态：完成时返回 outcome，过期/取消等返回分类错误。
+// 主通道是推送连接（与前端一致，状态即时到达）；推送静默时按节拍补一次
+// HTTP 轮询——服务号二维码（http://weixin.qq.com/…）的扫码状态不走推送。
+// 调用方按节拍反复调用。
 func (f *LoginFlow) PollScan(ctx context.Context) (ScanStatus, *LoginOutcome, error) {
 	if f.qr == nil {
 		return ScanWaiting, nil, errors.New("当前没有待轮询的二维码")
 	}
+	if f.sock != nil {
+		ev, err := f.sock.Next(ctx)
+		if err != nil {
+			f.closeScanSocket() // 推送断开不打断登录：本拍起退回轮询
+		} else {
+			handled, status, outcome, perr := f.applyScanEvent(ctx, ev)
+			if handled {
+				return status, outcome, perr
+			}
+			if time.Since(f.lastPoll) < scanPollFallbackInterval {
+				return ScanWaiting, nil, nil // 心跳保活：状态未变，且离上次轮询还近
+			}
+		}
+	}
+	return f.pollScanHTTP(ctx)
+}
+
+// applyScanEvent 把推送事件落成 PollScan 的返回值；handled=false 表示「状态未变」。
+func (f *LoginFlow) applyScanEvent(ctx context.Context, ev scanEvent) (bool, ScanStatus, *LoginOutcome, error) {
+	switch ev {
+	case scanEventLogined:
+		outcome, err := f.completeScan(ctx)
+		if errors.Is(err, errScanNotReady) {
+			return true, ScanScanned, nil, nil
+		}
+		return true, ScanScanned, outcome, err
+	case scanEventLogining:
+		return true, ScanScanned, nil, nil
+	case scanEventCancelled:
+		return true, ScanWaiting, nil, &LoginError{Kind: LoginErrScanCancelled, Msg: "微信侧已取消本次登录授权"}
+	case scanEventAccountBind:
+		return true, ScanWaiting, nil, &LoginError{Kind: LoginErrAccountBind, Msg: "该微信尚未绑定统一认证账号，需先在浏览器完成一次绑定后再用本工具登录"}
+	case scanEventExpired:
+		return true, ScanWaiting, nil, &LoginError{Kind: LoginErrQRExpired, Msg: "二维码已过期"}
+	default:
+		return false, ScanWaiting, nil, nil
+	}
+}
+
+// pollScanHTTP 是 HTTP 轮询通道：GET logincheck 拿当前扫码状态。
+func (f *LoginFlow) pollScanHTTP(ctx context.Context) (ScanStatus, *LoginOutcome, error) {
+	f.lastPoll = time.Now()
 	q := url.Values{}
 	q.Set("token", f.qr.Token)
 	q.Set("version", fmt.Sprintf("%d", f.qr.Version))
@@ -328,7 +419,16 @@ func (f *LoginFlow) PollScan(ctx context.Context) (ScanStatus, *LoginOutcome, er
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return ScanWaiting, nil, nil
 	}
-	if body.Status != http.StatusOK || body.Data == nil {
+	if body.Status != ssoCodeSuccess {
+		traceStatus(fmt.Sprintf("code=%d", body.Status))
+		// 1013 参数错误 / 1019 二维码错误：扫码会话已不存在（过期、被刷新替换或
+		// 已被收尾消费）。前端把这两个码同样当作「过期」并给出刷新入口。
+		if body.Status == ssoCodeParamError || body.Status == ssoCodeQRCodeError {
+			return ScanWaiting, nil, &LoginError{Kind: LoginErrQRExpired, Msg: "二维码已过期"}
+		}
+		return ScanWaiting, nil, nil
+	}
+	if body.Data == nil {
 		traceStatus("null")
 		return ScanWaiting, nil, nil // 尚未扫码（服务端 data 为空）
 	}
@@ -341,19 +441,9 @@ func (f *LoginFlow) PollScan(ctx context.Context) (ScanStatus, *LoginOutcome, er
 		}
 		return ScanScanned, outcome, err
 	case "LOGINING":
-		// 已扫码：微信侧自动授权时状态可能不再推进，主动尝试收尾。前两次每拍都
-		// 试，之后每 5 拍试一次，避免反复打 dologin。
-		f.scanPolls++
-		if f.scanCompletes < 2 || f.scanPolls%5 == 0 {
-			f.scanCompletes++
-			outcome, err := f.completeScan(ctx)
-			if err == nil {
-				return ScanScanned, outcome, nil
-			}
-			if !errors.Is(err, errScanNotReady) {
-				return ScanScanned, nil, err
-			}
-		}
+		// 已扫码、等微信侧授权完成。此处不能收尾：dologin 一旦发出就会消费掉
+		// 本次扫码会话（未授权时调用同样返回「登录成功」，之后 logincheck 直接
+		// 回 1013），授权动作随后落地就会失败，手机上表现为「二维码已过期」。
 		return ScanScanned, nil, nil
 	case "QUIT_LOGIN":
 		return ScanWaiting, nil, &LoginError{Kind: LoginErrScanCancelled, Msg: "微信侧已取消本次登录授权"}
@@ -603,6 +693,7 @@ func (f *LoginFlow) SubmitMFA(ctx context.Context, code, mfaType string) (*Login
 // done 序列化两个域的会话 Cookie，并立即用业务接口校验会话确实可用：
 // 匿名会话同样带 jms_sessionid，只看字段存在会把「ticket 未被接受」误判为成功。
 func (f *LoginFlow) done(ctx context.Context) (*LoginOutcome, error) {
+	f.closeScanSocket() // 登录完成：扫码会话已收尾，推送通道不再需要
 	biz := f.serializeCookies(f.host)
 	if !strings.Contains(biz, "jms_sessionid=") {
 		return nil, fmt.Errorf("登录后未拿到业务会话 Cookie（jms_sessionid），实际字段：%s", cookieNames(biz))
@@ -677,10 +768,26 @@ func trace(method string, u *url.URL, resp *http.Response) {
 	}
 }
 
+// dumpLoginPage 在调试落盘开启时把 SSO 登录页另存一份（<目标>.page.html）：
+// 不同扫码通道（小程序码 / 服务号码）下发的页面脚本不同，排查时要看真实那一版。
+func dumpLoginPage(raw []byte) {
+	if loginDebugTarget == "" || loginDebugTarget == "1" {
+		return
+	}
+	_ = os.WriteFile(loginDebugTarget+".page.html", raw, 0600)
+}
+
 // traceStatus 记录扫码状态（调试用）。
 func traceStatus(status string) {
 	if w := debugWriter(); w != nil {
 		fmt.Fprintf(w, "[login]   scan-status=%s\n", status)
+	}
+}
+
+// traceNote 记录一条登录链路备注（调试用）。
+func traceNote(format string, args ...any) {
+	if w := debugWriter(); w != nil {
+		fmt.Fprintf(w, "[login] "+format+"\n", args...)
 	}
 }
 

@@ -170,7 +170,7 @@ func WaitScan(ctx context.Context, flow ScanFlow, input <-chan []byte, out io.Wr
 	if qr == nil {
 		return nil, errors.New("登录流程未提供二维码")
 	}
-	if err := RenderQR(out, qr.Content); err != nil {
+	if err := RenderQR(out, qr.ScanPayload()); err != nil {
 		return nil, err
 	}
 	fmt.Fprintln(out, "请用微信扫描上方二维码完成登录（r 刷新二维码，q 取消）")
@@ -240,7 +240,7 @@ func refreshQR(ctx context.Context, flow ScanFlow, out io.Writer) error {
 	if qr == nil {
 		return errors.New("刷新二维码后内容为空")
 	}
-	if err := RenderQR(out, qr.Content); err != nil {
+	if err := RenderQR(out, qr.ScanPayload()); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "二维码已刷新，请用微信扫描（r 刷新二维码，q 取消）")
