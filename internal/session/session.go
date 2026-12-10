@@ -55,6 +55,7 @@ type Options struct {
 	Debug             bool          // 打印收发消息（stderr）
 	Account           string        // 账号 username（如 ubuntu）；空则取资产首个授权账号
 	Notice            io.Writer     // 连接提示（使用的账号等）；默认 os.Stderr
+	OnReady           func()        // 会话就绪（raw mode + TERMINAL_INIT 之后、开始读本地输入之前）回调
 	Shell             string        // 终端 shell（预留，纯透传模式不启动本地 shell）
 	Input             io.Reader     // 本地输入；默认 os.Stdin
 	Output            io.Writer     // 本地输出；默认 os.Stdout
@@ -78,16 +79,6 @@ func Run(ctx context.Context, cfg *config.Config, target string, opts Options) e
 	}
 	fmt.Fprintf(notice, "使用账号 %s\n", tgt.Account.Username)
 
-	// 本地终端：raw mode（非交互场景下由注入的 Input/Output 接管）
-	t := opts.Term
-	if t == nil {
-		p, err := terminal.Open(opts.Shell)
-		if err != nil {
-			return err
-		}
-		defer p.Restore()
-		t = p
-	}
 	input := opts.Input
 	if input == nil {
 		input = os.Stdin
@@ -125,10 +116,27 @@ func Run(ctx context.Context, cfg *config.Config, target string, opts Options) e
 		}
 	}
 
+	// 本地终端进入 raw mode（非交互场景下由注入的 Term/Input/Output 接管）。
+	// 放在连接建立之后：terminal.Open 会清掉连接期间积压在终端里的输入，
+	// 避免连接那几秒敲的内容被发到远端。
+	t := opts.Term
+	if t == nil {
+		p, err := terminal.Open(opts.Shell)
+		if err != nil {
+			return err
+		}
+		defer p.Restore()
+		t = p
+	}
+
 	// 发送 TERMINAL_INIT（Text JSON 控制帧，v3 实测有效）
 	cols, rows := t.Size()
 	if err := conn.WriteControl(jumpserver.NewMessage(jumpserver.MsgTerminalInit, wsID, jumpserver.SizeData(cols, rows))); err != nil {
 		return fmt.Errorf("发送 TERMINAL_INIT 失败：%w", err)
+	}
+
+	if opts.OnReady != nil {
+		opts.OnReady()
 	}
 
 	// 本地中断（Ctrl-C/SIGTERM）→ 正常退出。注意 raw mode 下 Ctrl-C 会作为

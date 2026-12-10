@@ -43,11 +43,12 @@ type REPL struct {
 	page     int    // 当前页（0 起）
 	pageSize int
 
-	// 输入通道：唯一 stdin 读取 goroutine 按模式分发（命令模式 → cmdCh；
-	// 会话模式 → sessCh），避免会话结束后泄漏的上行 goroutine 与 REPL 竞争抢读。
+	// 输入通道：唯一 stdin 读取 goroutine 按模式分发（见 dispatch），避免会话
+	// 结束后泄漏的上行 goroutine 与 REPL 竞争抢读。
 	cmdCh  chan []byte
-	sessMu sync.Mutex
-	sessCh chan []byte // 非 nil 表示当前处于终端会话
+	inMu   sync.Mutex
+	inMode inputMode
+	sessCh chan []byte // inMode == modeSession 时的会话输入通道
 
 	// connect 连接指定资产；默认调用 session.Run，测试可注入 mock。
 	connect func(a jumpserver.Asset) error
@@ -60,7 +61,7 @@ func Run(opts Options) error {
 	if err := r.loadConfig(); err != nil {
 		return err
 	}
-	r.startInput()
+	r.startInput(os.Stdin)
 	r.printBanner()
 	return r.loop()
 }
@@ -149,21 +150,74 @@ func (r *chanReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// inputMode 是 stdin 分发模式。
+type inputMode int
+
+const (
+	// modeDiscard 丢弃输入：命令执行期间（含拉取资产、建立连接）敲的内容
+	// 不会在之后被当成命令或资产名执行。零值即丢弃，默认安全。
+	modeDiscard inputMode = iota
+	// modeCmd REPL 正在等待命令输入：发 cmdCh。
+	modeCmd
+	// modeSession 终端会话已就绪：发 sessCh（session 上行消费）。
+	modeSession
+)
+
+// setMode 切换分发模式；切到会话模式时同时设置会话通道。
+func (r *REPL) setMode(m inputMode, sessCh chan []byte) {
+	r.inMu.Lock()
+	r.inMode, r.sessCh = m, sessCh
+	r.inMu.Unlock()
+}
+
+// dispatch 按当前模式投递一块输入字节。
+func (r *REPL) dispatch(data []byte) {
+	r.inMu.Lock()
+	mode, ch := r.inMode, r.sessCh
+	r.inMu.Unlock()
+	switch mode {
+	case modeSession:
+		ch <- data
+	case modeCmd:
+		r.cmdCh <- data
+	default:
+		// modeDiscard：丢弃
+	}
+}
+
+// drain 丢弃命令通道里尚未消费的输入（含读缓冲中的残留），在每条命令执行后、
+// 下一次提示符之前调用。
+func (r *REPL) drain(reader *bufio.Reader, cr *chanReader) {
+	cr.buf = nil
+	for {
+		select {
+		case _, ok := <-r.cmdCh:
+			if !ok { // stdin 已 EOF：通道已关闭，后续读取会返回 io.EOF
+				reader.Reset(cr)
+				return
+			}
+		default:
+			reader.Reset(cr)
+			return
+		}
+	}
+}
+
 // startInput 启动唯一的 stdin 读取 goroutine 与模式分发 goroutine。
 //
-// 输入模型（修复回 REPL 后首次输入被吞的 bug）：唯一 stdin 读取 goroutine
-// 把字节投递到 rawCh；分发 goroutine 按当前模式转发——会话模式发 sessCh
-// （session 消费），否则发 cmdCh（REPL 命令循环消费）。会话结束后分发不再
-// 发 sessCh，泄漏的输入读取 goroutine 阻塞在 channel 接收而非 fd 读取，
+// 输入模型：唯一 stdin 读取 goroutine 把字节投递到 rawCh；分发 goroutine 按
+// 当前模式转发（见 inputMode）。只有 REPL 显示提示符等待输入时才接收命令；
+// 命令执行和建立连接期间的输入一律丢弃，会话就绪后才转给远端。会话结束后
+// 分发不再发 sessCh，泄漏的上行 goroutine 阻塞在 channel 接收而非 fd 读取，
 // 不再与 REPL 竞争 stdin。
-func (r *REPL) startInput() {
+func (r *REPL) startInput(in io.Reader) {
 	rawCh := make(chan []byte, 64)
 	r.cmdCh = make(chan []byte, 64)
 
-	go func() { // 唯一读取 os.Stdin 的 goroutine
+	go func() { // 唯一读取 stdin 的 goroutine
 		buf := make([]byte, 4096)
 		for {
-			n, err := os.Stdin.Read(buf)
+			n, err := in.Read(buf)
 			if n > 0 {
 				cp := make([]byte, n)
 				copy(cp, buf[:n])
@@ -175,17 +229,9 @@ func (r *REPL) startInput() {
 			}
 		}
 	}()
-	go func() { // 模式分发：会话模式 > 命令模式
+	go func() { // 模式分发
 		for data := range rawCh {
-			r.sessMu.Lock()
-			ch := r.sessCh
-			r.sessMu.Unlock()
-			switch {
-			case ch != nil:
-				ch <- data
-			default:
-				r.cmdCh <- data
-			}
+			r.dispatch(data)
 		}
 		// stdin EOF（Ctrl-D）：关闭命令通道让命令循环按退出处理。
 		// 会话通道由 session 自行收敛，不在此关闭。
@@ -196,10 +242,13 @@ func (r *REPL) startInput() {
 // loop 命令主循环（正常行输入模式；Ctrl-D 行首 = EOF 退出）。
 // stdin 读取与模式分发已由 startInput 启动，此处仅消费命令通道。
 func (r *REPL) loop() error {
-	reader := bufio.NewReader(&chanReader{ch: r.cmdCh})
+	cr := &chanReader{ch: r.cmdCh}
+	reader := bufio.NewReader(cr)
 	for {
 		fmt.Print("reedferry> ")
+		r.setMode(modeCmd, nil)
 		line, err := reader.ReadString('\n')
+		r.setMode(modeDiscard, nil)
 		line = strings.TrimSpace(line)
 		if err != nil {
 			if err == io.EOF {
@@ -214,7 +263,9 @@ func (r *REPL) loop() error {
 		if line == "" {
 			continue
 		}
-		if err := r.runCommand(line); err != nil {
+		err = r.runCommand(line)
+		r.drain(reader, cr)
+		if err != nil {
 			if errors.Is(err, errQuit) {
 				return nil
 			}
@@ -347,24 +398,22 @@ func (r *REPL) cmdReload() error {
 }
 
 // connectAsset 建立终端会话；会话结束后回到 REPL。
-// 会话期间把 stdin 分发切换到会话 channel（sessCh），结束后切回命令模式。
 func (r *REPL) connectAsset(a jumpserver.Asset) error {
 	if r.connect != nil {
 		return r.connect(a)
 	}
 	fmt.Printf("正在连接 %s（%s）...\n", a.Hostname, a.Address)
 
+	// 建立连接期间保持丢弃模式；会话就绪（raw mode + TERMINAL_INIT 之后）
+	// 才把输入转给远端，结束后回到丢弃模式（loop 再切回命令模式）。
 	sessCh := make(chan []byte, 256)
-	r.sessMu.Lock()
-	r.sessCh = sessCh
-	r.sessMu.Unlock()
-	defer func() {
-		r.sessMu.Lock()
-		r.sessCh = nil
-		r.sessMu.Unlock()
-	}()
+	defer r.setMode(modeDiscard, nil)
 
-	err := session.Run(context.Background(), r.cfg, a.ID, session.Options{Account: r.account(), Input: &chanReader{ch: sessCh}})
+	err := session.Run(context.Background(), r.cfg, a.ID, session.Options{
+		Account: r.account(),
+		Input:   &chanReader{ch: sessCh},
+		OnReady: func() { r.setMode(modeSession, sessCh) },
+	})
 	if err != nil {
 		if hint := r.authHint(err); hint != "" {
 			err = errors.New(hint)

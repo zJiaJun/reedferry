@@ -40,6 +40,9 @@ func Open(shell string) (*PTY, error) {
 	if err != nil {
 		return nil, fmt.Errorf("进入 raw mode 失败：%w", err)
 	}
+	// 丢弃 raw mode 之前积压在终端输入队列里的内容（如连接期间敲了一半的行），
+	// 失败不影响会话。
+	_ = flushInput(fd)
 	w, h, err := term.GetSize(fd)
 	if err != nil {
 		_ = term.Restore(fd, oldState)

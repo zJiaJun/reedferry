@@ -313,3 +313,54 @@ func TestFetchAssetsAuthExpired(t *testing.T) {
 		t.Error("network error should not produce auth hint")
 	}
 }
+
+// ---------- 输入分发 ----------
+
+// 默认（命令执行/建立连接期间）丢弃输入；等待命令时发命令通道；会话就绪后发会话通道
+func TestDispatchModes(t *testing.T) {
+	r := &REPL{cmdCh: make(chan []byte, 4)}
+	r.dispatch([]byte("typed-while-busy\n"))
+	if len(r.cmdCh) != 0 {
+		t.Fatal("input in discard mode must be dropped")
+	}
+	r.setMode(modeCmd, nil)
+	r.dispatch([]byte("list\n"))
+	if got := string(<-r.cmdCh); got != "list\n" {
+		t.Errorf("cmd mode: got %q", got)
+	}
+	sess := make(chan []byte, 1)
+	r.setMode(modeSession, sess)
+	r.dispatch([]byte("ls\r"))
+	if len(r.cmdCh) != 0 || string(<-sess) != "ls\r" {
+		t.Error("session mode should deliver to session channel only")
+	}
+	r.setMode(modeDiscard, nil)
+	r.dispatch([]byte("after-session\n"))
+	if len(r.cmdCh) != 0 || len(sess) != 0 {
+		t.Error("input after session end must be dropped")
+	}
+}
+
+// 命令执行后清空残留：同一块里的后续行、通道里积压的块都不会被当成下一条命令
+func TestDrainLeftover(t *testing.T) {
+	r := &REPL{cmdCh: make(chan []byte, 4)}
+	cr := &chanReader{ch: r.cmdCh}
+	reader := bufio.NewReader(cr)
+	r.cmdCh <- []byte("web-01\nstray-1\n")
+	r.cmdCh <- []byte("stray-2\n")
+	line, err := reader.ReadString('\n')
+	if err != nil || line != "web-01\n" {
+		t.Fatalf("first line: %q %v", line, err)
+	}
+	r.drain(reader, cr)
+	r.cmdCh <- []byte("help\n")
+	if line, _ := reader.ReadString('\n'); line != "help\n" {
+		t.Errorf("after drain: got %q, want help", line)
+	}
+	// stdin 已 EOF：drain 后读取立即返回 io.EOF
+	close(r.cmdCh)
+	r.drain(reader, cr)
+	if _, err := reader.ReadString('\n'); err != io.EOF {
+		t.Errorf("want io.EOF after drain on closed channel, got %v", err)
+	}
+}
