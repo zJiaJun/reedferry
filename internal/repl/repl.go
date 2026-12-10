@@ -2,7 +2,7 @@
 // 编号直连、直接输入主机名/IP 连接与连接编排（调用 session.Run）。
 //
 // 启动流程：确保配置存在（不存在时自动创建示例模板）→ Cookie 为空提示编辑 →
-// 有 Cookie 则拉取资产（失败提示可重试）→ 提示符循环。
+// 提示符循环（首次 list 惰性拉取资产）。登录态失效时只提示，不自动登录。
 // REPL 使用正常行输入模式（非 raw mode）；只有连接进入会话时才由 session 切 raw mode。
 package repl
 
@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 
-	"reedferry/internal/authui"
 	"reedferry/internal/config"
 	"reedferry/internal/jumpserver"
 	"reedferry/internal/session"
@@ -39,196 +38,39 @@ type REPL struct {
 	pageSize int
 
 	// 输入通道：唯一 stdin 读取 goroutine 按模式分发（命令模式 → cmdCh；
-	// 会话模式 → sessCh；登录模式 → loginCh），避免会话结束后泄漏的上行
-	// goroutine 与 REPL 竞争抢读。
-	cmdCh   chan []byte
-	sessMu  sync.Mutex
-	sessCh  chan []byte // 非 nil 表示当前处于终端会话
-	loginMu sync.Mutex
-	loginCh chan []byte // 非 nil 表示当前处于交互式登录（登录输入分发目标）
+	// 会话模式 → sessCh），避免会话结束后泄漏的上行 goroutine 与 REPL 竞争抢读。
+	cmdCh  chan []byte
+	sessMu sync.Mutex
+	sessCh chan []byte // 非 nil 表示当前处于终端会话
 
 	// connect 连接指定资产；默认调用 session.Run，测试可注入 mock。
 	connect func(a jumpserver.Asset) error
-
-	// login 登录（微信扫码 + 可选 2FA + 写配置）；默认走真实登录流程，
-	// 测试可注入 mock。返回 ok=false 表示用户主动取消登录。
-	login func() (ok bool, err error)
 }
 
-// Run 启动交互式 REPL：确保配置 → 按需登录 → 显示欢迎与 help → 命令循环。
+// Run 启动交互式 REPL：确保配置 → 显示欢迎与 help → 命令循环。
 // 资产列表不做自动拉取：首次 list 时惰性拉取（KISS）。
 func Run() error {
 	r := &REPL{pageSize: pageSize}
 	if err := r.loadConfig(); err != nil {
 		return err
 	}
-	// 先启动 stdin 分发（唯一读取 goroutine + 模式分发）：启动时的按需登录
-	// （loginIfNeeded）与 REPL 内 login 命令均经登录分发通道输入，与会话模式
-	// 同语义，避免登录输入与命令循环竞争抢读。
 	r.startInput()
-	if err := r.loginIfNeeded(); err != nil {
-		return err
-	}
 	r.printBanner()
 	return r.loop()
 }
 
-// loginIfNeeded 启动时按需登录：Cookie 为空、或现有 Cookie 已失效
-// （401/302/403，经资产树根端点校验）时进入交互式登录，成功后把新会话
-// Cookie 写入配置（沿用 0600 原子写）。
-//
-// 不阻塞启动：用户主动取消（EOF）、网络不可达、登录失败等均打印提示后
-// 继续进 REPL（保留手动编辑配置文件粘贴 Cookie 的工作流）；仅配置写入失败
-// 等致命错误原样返回。
-func (r *REPL) loginIfNeeded() error {
-	// 模板占位 host / 空 host：无法自动登录，提示编辑地址后进 REPL
-	if r.cfg.Host == "" || r.cfg.Host == config.ExampleHost {
-		if r.cfg.Cookie == "" {
-			fmt.Fprintf(os.Stderr, "配置文件 %s 未配置 JumpServer 地址：请编辑填入 host（如 https://your-jumpserver.example.com）后输入 reload 或重启生效\n", config.Path())
-		}
-		return nil
-	}
-	need := r.cfg.Cookie == ""
-	if !need {
-		status, err := jumpserver.VerifySession(context.Background(), r.cfg.Host, r.cfg.Cookie)
-		if err == nil && status == http.StatusOK {
-			return nil
-		}
-		var ae *jumpserver.APIError
-		if !errors.As(err, &ae) {
-			// 网络类错误（不可达/超时）：不阻塞启动，进 REPL 后由 list 报错提示
-			return nil
-		}
-		switch ae.StatusCode {
-		case http.StatusUnauthorized, http.StatusFound, http.StatusForbidden:
-			fmt.Fprintln(os.Stderr, "会话已失效（HTTP", ae.StatusCode, "），开始自动登录")
-			need = true
-		}
-	}
-	if !need {
-		return nil
-	}
-	ok, err := r.interactiveLogin()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "自动登录未完成：", err)
-	}
-	_ = ok // 登录结果不影响启动（成功/取消/失败均进入 REPL，用户可随时手动 login）
-	return nil
-}
-
-// interactiveLogin 执行一次登录（统一认证微信扫码 + 业务侧可选 2FA），
-// 成功后把新会话 Cookie 写入配置并清空资产缓存（下次 list 重新拉取）。
-// 返回 ok=false 表示用户主动取消登录。测试可注入 r.login 替代网络流程。
-//
-// 扫码与验证码输入经登录分发通道（loginCh）读取，与会话模式同语义：唯一
-// stdin 读取 goroutine 按当前模式投递字节，登录输入不与命令循环/会话模式
-// 竞争抢读。配置中留有统一认证会话 Cookie 时先尝试静默换票（CAS 会话未
-// 过期则无需扫码），失效时才渲染二维码。
-func (r *REPL) interactiveLogin() (ok bool, err error) {
-	if r.login != nil {
-		ok, err = r.login()
-		if err != nil || !ok {
-			return ok, err
-		}
-		// 登录 hook 已更新 r.cfg.Cookie：统一在此持久化（沿用 0600 原子写）
-		if err := r.persistLogin(); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	// 登录模式：登录分发通道（唯一 stdin 读取 goroutine 此时按登录模式投递）
-	loginCh := make(chan []byte, 64)
-	r.loginMu.Lock()
-	r.loginCh = loginCh
-	r.loginMu.Unlock()
-	defer func() {
-		r.loginMu.Lock()
-		if r.loginCh == loginCh {
-			r.loginCh = nil
-		}
-		r.loginMu.Unlock()
-	}()
-	hr := authui.NewHiddenReader(loginCh, int(os.Stdin.Fd()))
-	ctx := context.Background()
-
-	flow, outcome, err := jumpserver.NewLoginFlow(ctx, r.cfg.Host, r.cfg.SSOCookie)
-	if err != nil {
-		return false, err
-	}
-	if outcome.NeedQR {
-		fmt.Fprintln(os.Stdout, "开始 JumpServer 登录（统一认证微信扫码；扫码后自动写入会话 Cookie）")
-		outcome, err = authui.WaitScan(ctx, flow, loginCh, os.Stdout)
-		if err != nil {
-			if errors.Is(err, authui.ErrCancelled) {
-				fmt.Fprintln(os.Stderr, "已取消登录；可重新输入 login，或编辑配置文件粘贴 Cookie 后 reload")
-				return false, nil
-			}
-			return false, err
-		}
-	}
-	// 业务侧 2FA 挑战：循环直至登录完成（RunMFA 内部处理验证码错误重试）
-	for outcome.NeedMFA {
-		outcome, err = authui.RunMFA(ctx, flow, outcome.Prompt, hr, os.Stdout)
-		if err != nil {
-			if errors.Is(err, authui.ErrNotTTY) || errors.Is(err, io.EOF) {
-				fmt.Fprintln(os.Stderr, "已取消登录")
-				return false, nil
-			}
-			return false, err
-		}
-	}
-	// 登录完成：写入配置（沿用 0600 原子写，见 config.Save）
-	r.cfg.Cookie = outcome.Cookie
-	if outcome.SSOCookie != "" {
-		r.cfg.SSOCookie = outcome.SSOCookie
-	}
-	if err := r.persistLogin(); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// persistLogin 把已更新的会话 Cookie 写入配置并清空资产缓存。
-func (r *REPL) persistLogin() error {
-	if err := config.Save(r.cfg); err != nil {
-		return fmt.Errorf("登录成功但写入配置失败：%w", err)
-	}
-	r.assets = nil // 新会话：清空资产缓存，下次 list 重新拉取
-	fmt.Fprintln(os.Stdout, "登录成功，会话 Cookie 已写入配置文件（统一认证会话一并保存，下次过期可免扫码续期）")
-	return nil
-}
-
-// cmdLogin 手动触发重新登录（login 命令）。
-func (r *REPL) cmdLogin() error {
-	ok, err := r.interactiveLogin()
-	if err != nil {
-		return err
-	}
-	if ok {
-		r.cmdList()
-	}
-	return nil
-}
-
-// maybeRelogin 在 API/会话因 401/302/403 失效时发起交互式登录；
-// 成功换取新 Cookie 并写入配置后返回 true（调用方重试原操作）。
-func (r *REPL) maybeRelogin(err error) bool {
+// authHint 在 401/302/403（登录态失效）时返回处理提示；其他错误返回空串。
+// 不再自动登录：登录态只来自浏览器，由用户在浏览器重新登录后更新。
+func authHint(err error) string {
 	var ae *jumpserver.APIError
 	if !errors.As(err, &ae) {
-		return false
+		return ""
 	}
 	switch ae.StatusCode {
 	case http.StatusUnauthorized, http.StatusFound, http.StatusForbidden:
-		fmt.Fprintln(os.Stderr, "会话已失效（HTTP", ae.StatusCode, "），开始重新登录")
-	default:
-		return false
+		return fmt.Sprintf("登录态失效（HTTP %d）：请在浏览器重新登录 JumpServer，更新 Cookie 后输入 reload", ae.StatusCode)
 	}
-	ok, lerr := r.interactiveLogin()
-	if lerr != nil {
-		fmt.Fprintln(os.Stderr, "重新登录失败：", lerr)
-		return false
-	}
-	return ok
+	return ""
 }
 
 // printBanner 输出简短欢迎与命令帮助。
@@ -249,22 +91,19 @@ func (r *REPL) loadConfig() error {
 	}
 	r.cfg = cfg
 	if cfg.Cookie == "" {
-		fmt.Printf("配置文件 %s 中 Cookie 为空：可直接输入 login 或重启 reedferry 登录（微信扫码）；也可编辑该文件填入 Cookie（浏览器登录后 F12 → Network → 任选请求 → 复制 Cookie 请求头），然后输入 reload 或重启生效。\n", config.Path())
+		fmt.Printf("配置文件 %s 中 Cookie 为空：请编辑该文件填入 Cookie（浏览器登录后 F12 → Network → 任选请求 → 复制 Cookie 请求头），然后输入 reload 或重启生效。\n", config.Path())
 	}
 	return nil
 }
 
-// fetchAssets 拉取资产列表（API 全量，本地过滤/分页）；
-// 会话失效（401/302/403）时自动触发重新登录并重试一次。
+// fetchAssets 拉取资产列表（API 全量，本地过滤/分页）。
 func (r *REPL) fetchAssets() error {
 	assets, err := jumpserver.ListAssets(context.Background(), r.cfg.Host, r.cfg.Cookie)
 	if err != nil {
-		if r.maybeRelogin(err) {
-			assets, err = jumpserver.ListAssets(context.Background(), r.cfg.Host, r.cfg.Cookie)
+		if hint := authHint(err); hint != "" {
+			return errors.New(hint)
 		}
-		if err != nil {
-			return err
-		}
+		return err
 	}
 	r.assets = assets
 	r.filter = ""
@@ -307,15 +146,13 @@ func (r *chanReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// startInput 启动唯一的 stdin 读取 goroutine 与模式分发 goroutine（在 Run 中
-// 于按需登录之前启动，保证启动登录与 REPL 内 login 命令均经分发通道输入）。
+// startInput 启动唯一的 stdin 读取 goroutine 与模式分发 goroutine。
 //
-// 输入模型（修复回 REPL 后首次输入被吞、登录输入无响应的 bug）：唯一 stdin
-// 读取 goroutine 把字节投递到 rawCh；分发 goroutine 按当前模式转发——登录
-// 模式发 loginCh（authui 登录输入消费），会话模式发 sessCh（session 消费），
-// 否则发 cmdCh（REPL 命令循环消费）。登录/会话结束后分发不再发对应通道，
-// 泄漏的输入读取 goroutine 阻塞在 channel 接收而非 fd 读取，不再与 REPL
-// 竞争 stdin。
+// 输入模型（修复回 REPL 后首次输入被吞的 bug）：唯一 stdin 读取 goroutine
+// 把字节投递到 rawCh；分发 goroutine 按当前模式转发——会话模式发 sessCh
+// （session 消费），否则发 cmdCh（REPL 命令循环消费）。会话结束后分发不再
+// 发 sessCh，泄漏的输入读取 goroutine 阻塞在 channel 接收而非 fd 读取，
+// 不再与 REPL 竞争 stdin。
 func (r *REPL) startInput() {
 	rawCh := make(chan []byte, 64)
 	r.cmdCh = make(chan []byte, 64)
@@ -335,31 +172,20 @@ func (r *REPL) startInput() {
 			}
 		}
 	}()
-	go func() { // 模式分发：登录模式 > 会话模式 > 命令模式
+	go func() { // 模式分发：会话模式 > 命令模式
 		for data := range rawCh {
-			r.loginMu.Lock()
-			lch := r.loginCh
-			r.loginMu.Unlock()
 			r.sessMu.Lock()
 			ch := r.sessCh
 			r.sessMu.Unlock()
 			switch {
-			case lch != nil:
-				lch <- data
 			case ch != nil:
 				ch <- data
 			default:
 				r.cmdCh <- data
 			}
 		}
-		// stdin EOF（Ctrl-D）：关闭登录通道让登录按取消处理；关闭命令通道让
-		// 命令循环按退出处理。会话通道由 session 自行收敛，不在此关闭。
-		r.loginMu.Lock()
-		if r.loginCh != nil {
-			close(r.loginCh)
-			r.loginCh = nil
-		}
-		r.loginMu.Unlock()
+		// stdin EOF（Ctrl-D）：关闭命令通道让命令循环按退出处理。
+		// 会话通道由 session 自行收敛，不在此关闭。
 		close(r.cmdCh)
 	}()
 }
@@ -419,8 +245,6 @@ func (r *REPL) runCommand(line string) error {
 		return nil
 	case line == "reload" || line == "r":
 		return r.cmdReload()
-	case line == "login":
-		return r.cmdLogin()
 	case line == "help" || line == "?":
 		r.cmdHelp()
 		return nil
@@ -514,7 +338,6 @@ func (r *REPL) cmdReload() error {
 
 // connectAsset 建立终端会话；会话结束后回到 REPL。
 // 会话期间把 stdin 分发切换到会话 channel（sessCh），结束后切回命令模式。
-// 会话因 401/302/403 断开（Cookie 失效）时自动重新登录并重试一次连接。
 func (r *REPL) connectAsset(a jumpserver.Asset) error {
 	if r.connect != nil {
 		return r.connect(a)
@@ -531,16 +354,11 @@ func (r *REPL) connectAsset(a jumpserver.Asset) error {
 		r.sessMu.Unlock()
 	}()
 
-	connect := func() error {
-		return session.Run(context.Background(), r.cfg, a.ID, session.Options{Input: &chanReader{ch: sessCh}})
-	}
-	err := connect()
-	if err != nil && r.maybeRelogin(err) {
-		// 已重新登录并写入新 Cookie：重试一次连接
-		fmt.Printf("已重新登录，再次连接 %s（%s）...\n", a.Hostname, a.Address)
-		err = connect()
-	}
+	err := session.Run(context.Background(), r.cfg, a.ID, session.Options{Input: &chanReader{ch: sessCh}})
 	if err != nil {
+		if hint := authHint(err); hint != "" {
+			err = errors.New(hint)
+		}
 		fmt.Printf("连接已断开：%v\n", err)
 	} else {
 		fmt.Printf("已断开 %s\n", a.Hostname)
@@ -558,7 +376,6 @@ func (r *REPL) cmdHelp() {
   <编号>           直接连接列表中的资产
   <主机名或IP>      直接输入名称连接
   reload / r       重新拉取资产（编辑配置文件后生效）
-  login            重新登录（微信扫码，自动更新会话 Cookie）
   help / ?         显示本帮助
   exit / quit      退出（Ctrl-D 同样可退出）
 `)
