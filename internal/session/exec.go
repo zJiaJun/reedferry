@@ -315,7 +315,10 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 			if phase != phaseRun {
 				return finish(fmt.Errorf("%w：%w", ErrShellNoReady, ctxErr(ctx, ctx.Err())))
 			}
-			return finish(ctxErr(ctx, ctx.Err()))
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return finish(fmt.Errorf("%w：已向远端发送 Ctrl-C，输出为超时前收到的部分", ErrTimeout))
+			}
+			return finish(ctx.Err())
 		}
 	}
 }
@@ -323,7 +326,7 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 // ctxErr 把 context 超时统一成 ErrTimeout，其他错误原样返回。
 func ctxErr(ctx context.Context, err error) error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%w：%w", ErrTimeout, err)
+		return ErrTimeout
 	}
 	return err
 }

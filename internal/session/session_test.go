@@ -513,14 +513,15 @@ func TestResolveAmbiguous(t *testing.T) {
 
 // UUID 直接作为资产 ID，不展开资产树
 func TestResolveUUID(t *testing.T) {
-	srv := fakeAPI(t, `INVALID`, twoUsers)
+	srv := fakeAPI(t, `INVALID`, `{"name":"db-01","address":"203.0.113.2","permed_accounts":[{"id":"u1","username":"root"},{"id":"u2","username":"ubuntu"}]}`)
 	defer srv.Close()
 	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
 	tgt, err := Resolve(context.Background(), cfg, "11111111-2222-3333-4444-555555555555", "ubuntu")
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	if tgt.AssetID != "11111111-2222-3333-4444-555555555555" || tgt.Account.ID != "u2" {
+	// 名称和地址从资产详情补上
+	if tgt.AssetID != "11111111-2222-3333-4444-555555555555" || tgt.Account.ID != "u2" || tgt.Hostname != "db-01" || tgt.Address != "203.0.113.2" {
 		t.Errorf("got %+v", tgt)
 	}
 }

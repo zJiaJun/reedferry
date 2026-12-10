@@ -131,7 +131,7 @@ func classifyError(status int) error {
 	case http.StatusFound, http.StatusUnauthorized, http.StatusForbidden:
 		// 302 跳登录页 / 401 / 403 均视为会话失效
 		return &APIError{StatusCode: status, Message: fmt.Sprintf(
-			"会话可能已失效（HTTP %d）：请输入 login 重新登录，或编辑配置文件重新粘贴 Cookie 后 reload", status)}
+			"会话已失效（HTTP %d）", status)}
 	case http.StatusNotFound:
 		// 当前实测端点见设计文档附录 D V1/V2 回填；仍 404 说明部署环境与实测不一致
 		return &APIError{StatusCode: status, Message: fmt.Sprintf(
@@ -289,19 +289,34 @@ func fetchTreeChildren(ctx context.Context, host, cookie, key string) ([]TreeNod
 	return wrapped.Results, nil
 }
 
-// ListSystemUsers 查询资产的可用账号（permed_accounts）；缺省取数组首个为默认。
-func ListSystemUsers(ctx context.Context, host, cookie, assetID string) ([]SystemUser, error) {
+// AssetDetail 是单资产详情（只解析用得到的字段）。
+type AssetDetail struct {
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	Address        string       `json:"address"`
+	PermedAccounts []SystemUser `json:"permed_accounts"`
+}
+
+// GetAsset 查询单资产详情：名称、地址与可用账号（permed_accounts）。
+func GetAsset(ctx context.Context, host, cookie, assetID string) (*AssetDetail, error) {
 	raw, err := request(ctx, host, cookie, fmt.Sprintf(apiSelfAssetFmt, url.PathEscape(assetID)), nil)
 	if err != nil {
 		return nil, err
 	}
-	var body struct {
-		PermedAccounts []SystemUser `json:"permed_accounts"`
+	var d AssetDetail
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return nil, fmt.Errorf("解析资产详情失败（%v）；请按设计文档附录 D V2 排查 API 路径", err)
 	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, fmt.Errorf("解析账号响应失败（%v）；请按设计文档附录 D V2 排查 API 路径", err)
+	return &d, nil
+}
+
+// ListSystemUsers 查询资产的可用账号（permed_accounts）；缺省取数组首个为默认。
+func ListSystemUsers(ctx context.Context, host, cookie, assetID string) ([]SystemUser, error) {
+	d, err := GetAsset(ctx, host, cookie, assetID)
+	if err != nil {
+		return nil, err
 	}
-	return body.PermedAccounts, nil
+	return d.PermedAccounts, nil
 }
 
 // VerifySession 请求资产树根节点校验 Cookie 会话有效性（config test 使用），

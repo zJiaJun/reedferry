@@ -334,7 +334,7 @@ func Dial(ctx context.Context, cfg *config.Config, target, account string, notic
 // Target 是解析后的连接目标。
 type Target struct {
 	AssetID  string
-	Hostname string // 按名称/IP 解析时填写；按 UUID 连接时为空
+	Hostname string
 	Address  string
 	Account  jumpserver.SystemUser
 }
@@ -355,10 +355,14 @@ func Resolve(ctx context.Context, cfg *config.Config, target, account string) (*
 		}
 		t.AssetID, t.Hostname, t.Address = a.ID, a.Hostname, a.Address
 	}
-	users, err := jumpserver.ListSystemUsers(ctx, cfg.Host, cfg.Cookie, t.AssetID)
+	detail, err := jumpserver.GetAsset(ctx, cfg.Host, cfg.Cookie, t.AssetID)
 	if err != nil {
 		return nil, err
 	}
+	if t.Hostname == "" { // 按 UUID 连接：用详情补上名称和地址
+		t.Hostname, t.Address = detail.Name, detail.Address
+	}
+	users := detail.PermedAccounts
 	if len(users) == 0 {
 		return nil, fmt.Errorf("%w：资产 %s 没有授权账号", ErrAccountNotFound, target)
 	}

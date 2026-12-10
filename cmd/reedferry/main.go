@@ -140,7 +140,7 @@ func classify(err error, cfg *config.Config) (typ, msg string) {
 		}
 	}
 	if typ == errAuthExpired && cfg != nil {
-		msg = fmt.Sprintf("登录态失效（%s）：%s", msg, cfg.ReloginHint())
+		msg = fmt.Sprintf("%s：%s", msg, cfg.ReloginHint())
 	}
 	return typ, msg
 }

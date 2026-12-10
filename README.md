@@ -2,80 +2,76 @@
 
 > 谁谓河广？一苇杭之。——《诗经·卫风·河广》
 
-在本地终端中连接 JumpServer 资产的轻量工具——不依赖 SSH 直连端口，借道 JumpServer 的 Web 终端通道（WebSocket），找回 `ssh` 手感的本地终端体验。
+在本地终端中连接 JumpServer 资产的轻量工具——不依赖 SSH 直连端口，借道 JumpServer 的 Web 终端通道（WebSocket），找回 `ssh` 手感的本地终端体验；也可以作为非交互命令行，供 Claude Code、Codex 等 agent 在资产上执行命令、读取结果。
 
 ## 为什么需要它
 
-许多 JumpServer 部署只开放浏览器 Web 终端通道（443 WebSocket），不提供 SSH 直连端口，导致本地 `ssh` 无法连接资产。浏览器终端虽然可用，但缺少本地终端的手感：本地快捷键、多标签、复制粘贴、终端复用工具等。
+许多 JumpServer 部署只开放浏览器 Web 终端通道（443 WebSocket），不提供 SSH 直连端口，导致本地 `ssh` 无法连接资产。浏览器终端虽然可用，但缺少本地终端的手感，也无法被脚本或 agent 调用。
 
 Reedferry 让本地终端借道 Web 通道连接 JumpServer 资产，全程仍走 JumpServer 审计。
 
 ## 特性
 
 - 交互式 REPL：资产列表分页、关键字过滤、编号/主机名/IP 直连
-- 程序内登录：Cookie 为空或失效时在终端渲染统一认证（sso.zxxk.com）的微信扫码二维码，扫码确认后自动换票并写入会话 Cookie；JumpServer 侧仍要求 2FA 时继续提示动态验证码
-- 免扫码续期：同时保存统一认证域会话（`sso_cookie`），业务会话过期时先静默换票，只有统一认证会话也过期才需要再扫一次
-- 兼容手动复制 Cookie：保留浏览器登录后 F12 复制 Cookie 请求头的工作流（`login` 命令 / 编辑 config.json 均可）
+- 非交互 `exec`：执行一条命令，输出写 stdout，进程退出码等于远端命令退出码；`--json` 输出结构化结果
+- `list`：列出有权限的资产（名称、IP、UUID），可输出 JSON
+- 登录态来自浏览器：配置里填 Cookie，或自动从自建 [CookieCloud](https://github.com/easychen/CookieCloud) 取浏览器同步的 Cookie（本机解密，只留在内存）
+- `--account` 按 username 选择资产上的授权账号
 - 纯透传：本地终端字节流与 koko WebSocket 双向透传（v3 协议，Text JSON 控制帧 + Binary 裸字节数据帧）
 - 本地终端手感：raw mode、尺寸同步、30s 心跳保活、优雅退出
 - 单二进制交付，无外部依赖
 
 ## 安装
 
-### 构建
-
 需要 Go 1.26+：
 
 ```bash
-go build -o reedferry ./cmd/reedferry
+go build -trimpath -o reedferry ./cmd/reedferry
 ```
 
-交叉编译（如 Linux 服务器）：
+## 配置
+
+配置文件按以下顺序查找：`--config 路径` > 环境变量 `REEDFERRY_CONFIG` > `~/.config/reedferry/config.json`。程序只读配置，不会写入或自动生成配置文件。
+
+```json
+{
+  "host": "https://your-jumpserver.example.com",
+  "account": "ubuntu"
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `host` | JumpServer 地址（必填） |
+| `account` | 默认账号 username；命令行 `--account` 优先；都不填时取资产的第一个授权账号 |
+| `cookie` | 可选。浏览器 Cookie 请求头，至少含 `jms_sessionid` 和 `jms_csrftoken`。填了就直接使用；填了 Cookie 的配置文件权限必须是 0600 |
+| `cookiecloud_config` | 可选。CookieCloud 配置路径，默认 `~/.config/cookie-cloud/config.json` |
+
+### 登录态
+
+- `cookie` 有值：直接使用。
+- `cookie` 为空：从 CookieCloud 取发往 `host` 的 `jms_sessionid`、`jms_csrftoken`。CookieCloud 配置文件（权限 0600）：
+
+  ```json
+  {
+    "host": "http://192.168.50.31:18088",
+    "uuid": "浏览器扩展里的 UUID",
+    "password": "浏览器扩展里的密码",
+    "timeout": 10
+  }
+  ```
+
+  也可以用环境变量 `COOKIE_CLOUD_HOST`、`COOKIE_CLOUD_UUID`、`COOKIE_CLOUD_PASSWORD` 覆盖。非局域网地址必须使用 HTTPS；支持扩展的 `legacy` 与 `aes-128-cbc-fixed` 两种加密方式。
+
+Reedferry 不做任何登录。登录态失效（HTTP 401/302/403）时只报错：请在浏览器重新登录 JumpServer，再更新 Cookie 或在 CookieCloud 扩展里同步。
+
+## 使用
+
+### 交互式 REPL
 
 ```bash
-GOOS=linux GOARCH=amd64 go build -o reedferry-linux-amd64 ./cmd/reedferry
+reedferry [--config 路径] [--account ubuntu]
 ```
-
-### 运行
-
-```bash
-./reedferry
-```
-
-## 快速开始
-
-### 方式一：程序内扫码登录（推荐）
-
-1. 首次运行 `reedferry` 会自动创建配置文件 `~/.config/reedferry/config.json`，编辑填入 JumpServer 地址：
-
-   ```json
-   {
-     "host": "https://your-jumpserver.example.com",
-     "cookie": ""
-   }
-   ```
-
-2. 重新运行 `reedferry`：Cookie 为空时终端内渲染统一认证的微信二维码，用微信扫码并在手机上确认授权；若 JumpServer 仍要求 2FA，再输入动态验证码
-3. 登录成功自动把会话 Cookie（业务域 + 统一认证域）写入配置文件，直接输入 `list` 查看资产、输入编号或主机名连接
-
-### 方式二：手动复制 Cookie（原有方式）
-
-1. 浏览器登录 JumpServer（过 MFA）
-2. 复制会话 Cookie：F12 → Network → 任选一个请求 → Request Headers → **Cookie 行** → 复制
-3. 编辑 `~/.config/reedferry/config.json` 填入 Cookie：
-
-   ```json
-   {
-     "host": "https://your-jumpserver.example.com",
-     "cookie": "sessionid=xxx; jms_csrftoken=yyy"
-   }
-   ```
-
-4. 重新运行 `reedferry`（或会话失效时在 REPL 内输入 `reload` 重新拉取）
-
-> 会话失效（401/302/403）时程序会自动提示并重新登录，无需手动处理。
-
-## 命令
 
 ```
 list / l         显示资产列表（分页，每页 10 条）
@@ -84,11 +80,61 @@ prev / p         上一页
 /关键字           按主机名/IP 本地过滤（输入 / 清除过滤）
 <编号>           直接连接列表中的资产
 <主机名或IP>      直接输入名称连接
-reload / r       重新拉取资产（编辑配置文件后生效）
-login            重新登录（微信扫码，自动更新会话 Cookie）
+reload / r       重新读取配置和登录态（CookieCloud 重新取数），再拉取资产
 help / ?         显示本帮助
 exit / quit      退出（Ctrl-D 同样可退出）
 ```
+
+只有显示 `reedferry>` 提示符时才接收命令；拉取资产、建立连接期间敲的内容会被丢弃，不会在会话结束后被当成命令执行，也不会发到远端。
+
+### 列出资产
+
+```bash
+reedferry list [--json] [关键字]
+```
+
+文本输出为 `NAME / ADDRESS / ID` 三列；`--json` 输出数组，元素含 `name`、`address`、`id`、`platform`、`org`。
+
+### 非交互执行（供 agent 调用）
+
+```bash
+reedferry exec [--account ubuntu] [--timeout 2m] [--json] [--raw] <资产> -- <命令>
+```
+
+- `<资产>` 可以是名称、IP 或 UUID。名称/IP 需要展开整棵资产树（约数秒），UUID 直接连接更快；名称/IP 匹配到多个资产时报错，要求改用 UUID。
+- `--` 之后的参数用空格拼接成一条命令，在远端登录 shell 的子 shell 中执行，stdin 为 `/dev/null`。
+- 输出：stdout 为远端输出。远端是 PTY，命令的 stdout 和 stderr 会合并，无法区分。默认清除 ANSI 转义序列和 `\r`，`--raw` 保留。
+- 退出码：远端命令的退出码原样返回；reedferry 自身出错（配置、登录态、连接、超时等）返回 255。
+- 超时：`--timeout` 覆盖连接加执行的总时间（默认 2 分钟，`0` 表示不限）。超时后向远端发送 Ctrl-C 并退出会话，返回已收到的部分输出。
+- 不支持需要交互或全屏界面的命令（vim、top、less、`tail -f` 等），它们会一直等到超时。
+
+`--json` 输出单个 JSON 对象：
+
+```json
+{
+  "asset": {"name": "web-01", "address": "10.0.0.1", "id": "7ea3c36f-..."},
+  "account": "ubuntu",
+  "command": "uptime",
+  "exit_code": 0,
+  "output": " 15:08:11 up 45 days, ...\n",
+  "duration_ms": 2438
+}
+```
+
+出错时 `exit_code` 为 `null`，并带 `error`：
+
+| `error.type` | 含义 |
+| --- | --- |
+| `config_error` | 配置文件缺失或格式错误 |
+| `cookie_unavailable` | 取不到登录态（CookieCloud 配置缺失、连不上、没有该站 Cookie） |
+| `auth_expired` | 登录态失效（HTTP 401/302/403），需要在浏览器重新登录 |
+| `asset_not_found` / `asset_ambiguous` | 资产不存在 / 名称或 IP 匹配到多个资产 |
+| `account_not_found` | 资产上没有指定账号（消息里列出可用账号） |
+| `timeout` | 超时（`output` 为超时前收到的部分） |
+| `interrupted` | 被 Ctrl-C / SIGTERM 中断 |
+| `connect_failed` | 其他连接错误，或远端会话提前结束 |
+
+实现方式：连接后先关闭回显、颜色和分页，用带随机串的标记确认 shell 就绪，再用 START/END 标记取出命令输出和退出码，最后发送 `exit` 结束会话。命令原样出现在 JumpServer 的命令审计中。
 
 ## 工作原理
 
@@ -96,35 +142,30 @@ exit / quit      退出（Ctrl-D 同样可退出）
 本地终端 (raw mode)  ←→  koko WebSocket (wss://)  ←→  JumpServer 资产
 ```
 
-1. **认证**：会话 Cookie 两种来源——程序内扫码登录（业务 CAS 入口 → 统一认证微信扫码 → ticket 回跳 → 业务会话 Cookie，可续 2FA）；或手动复制浏览器会话 Cookie 粘贴到配置。API 请求带 `jms_sessionid`/`jms_csrftoken`，CSRF 头取 `jms_csrftoken`
+1. **认证**：会话 Cookie 来自配置或 CookieCloud。API 请求带 `jms_sessionid`/`jms_csrftoken`，CSRF 头取 `jms_csrftoken`
 2. **建连**：`POST /api/v1/authentication/connection-token/` 创建连接 token（带 CSRF 头），再以 `wss://{host}/koko/ws/terminal/?token={token}` 握手
 3. **传输**：Text 帧为 JSON 控制消息（CONNECT/CLOSE 等），Binary 帧为原始终端字节流，双向透传
 
-## 配置
-
-配置文件位于 `~/.config/reedferry/config.json`（权限 0600）：
-
-| 字段 | 说明 |
-| --- | --- |
-| `host` | JumpServer 地址，如 `https://your-jumpserver.example.com` |
-| `cookie` | 业务域会话 Cookie（登录凭据，请勿提交至版本库）。可由程序内登录自动写入，也可手动粘贴浏览器 Cookie |
-| `sso_cookie` | 统一认证域会话 Cookie，登录时自动写入；用于业务会话过期时静默换票，避免重复扫码 |
-
-首次运行自动创建示例模板（host 占位、cookie 为空）；Cookie 为空或失效时程序会引导交互式登录；编辑后 `reload` 生效或重启程序。
-
 ## 安全说明
 
-- Cookie 与 `sso_cookie` 都等价于浏览器登录态，配置文件请妥善保管（默认 0600 权限）
-- 扫码授权的身份由微信侧完成，程序内不接触账号密码；2FA 动态验证码输入时隐藏回显，不打印、不写日志、不落盘
-- 二维码是统一认证登录页的一次性入口（含随机 key），过期自动刷新，不包含任何凭据
+- Cookie 等价于浏览器登录态：写在配置里时文件权限必须是 0600；从 CookieCloud 取的 Cookie 只留在内存，不落盘、不出现在命令行参数和错误信息里
+- Reedferry 只向配置的 JumpServer 和 CookieCloud 发请求，不做任何登录或跳转
+- `exec` 不限制命令内容；需要只读限制时，请在调用方（如 agent 的 skill 或权限规则）做白名单
 - 连接仍经 JumpServer koko Web 通道，审计记录与浏览器 Web 终端一致
+
+## 开发
+
+```bash
+go test ./...
+```
+
+测试只使用本地 fake 服务端和临时目录（`TestMain` 会把 `HOME` 指到临时目录），不会读写真实配置，也不访问网络。
 
 ## 技术栈
 
 - Go 1.26+，单二进制
 - [gorilla/websocket](https://github.com/gorilla/websocket)：WebSocket 客户端
 - [golang.org/x/term](https://pkg.go.dev/golang.org/x/term)：终端 raw mode 与尺寸
-- [rsc.io/qr](https://pkg.go.dev/rsc.io/qr)：二维码编码（终端内以半块字符渲染）
 
 ## 致谢
 
