@@ -54,7 +54,7 @@ var (
 type Options struct {
 	Debug             bool          // 打印收发消息（stderr）
 	Account           string        // 账号 username（如 ubuntu）；空则取资产首个授权账号
-	Notice            io.Writer     // 连接提示（使用的账号等）；默认 os.Stderr
+	Notice            io.Writer     // 连接提示（使用的账号）；默认 os.Stderr
 	OnReady           func()        // 会话就绪（raw mode + TERMINAL_INIT 之后、开始读本地输入之前）回调
 	Shell             string        // 终端 shell（预留，纯透传模式不启动本地 shell）
 	Input             io.Reader     // 本地输入；默认 os.Stdin
@@ -68,16 +68,12 @@ type Options struct {
 // 返回 nil 表示正常退出（远端 shell 退出或本地中断）；非 nil 表示异常断开
 // （Cookie 过期/网络抖动等），由 CLI 层给出退出码与提示。
 func Run(ctx context.Context, cfg *config.Config, target string, opts Options) error {
-	// 解析目标（hostname / IP / UUID）与账号
-	tgt, err := Resolve(ctx, cfg, target, opts.Account)
+	d, err := Dial(ctx, cfg, target, opts.Account, opts.Notice)
 	if err != nil {
 		return err
 	}
-	notice := opts.Notice
-	if notice == nil {
-		notice = os.Stderr
-	}
-	fmt.Fprintf(notice, "使用账号 %s\n", tgt.Account.Username)
+	conn, wsID := d.Conn, d.ID
+	defer conn.Close()
 
 	input := opts.Input
 	if input == nil {
@@ -86,34 +82,6 @@ func Run(ctx context.Context, cfg *config.Config, target string, opts Options) e
 	output := opts.Output
 	if output == nil {
 		output = os.Stdout
-	}
-
-	// 创建建连 token（v3 实测流程：先 POST connection-token 拿 token，
-	// 再以 ?token={id} 建立 WebSocket，见附录 D V3）
-	tok, err := jumpserver.CreateConnectToken(ctx, cfg.Host, cfg.Cookie, cfg.CSRF(), tgt.AssetID, tgt.Account.ID)
-	if err != nil {
-		return err
-	}
-
-	// 建立 WebSocket（握手携带 Cookie 与 token，设计文档 6.1.2）
-	conn, err := jumpserver.Connect(ctx, cfg.Host, cfg.Cookie, tok.ID)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	// 等待下行 CONNECT 控制消息（Text JSON 帧），取得会话 id。
-	// 循环跳过可能先到的其他控制消息（如 TERMINAL_SESSION）。
-	var wsID string
-	for {
-		ev, err := conn.ReadEvent(ctx)
-		if err != nil {
-			return fmt.Errorf("等待 CONNECT 失败：%w", err)
-		}
-		if ev.Kind == jumpserver.EventControl && ev.Msg.Type == jumpserver.MsgConnect {
-			wsID = ev.Msg.ID
-			break
-		}
 	}
 
 	// 本地终端进入 raw mode（非交互场景下由注入的 Term/Input/Output 接管）。
@@ -312,6 +280,53 @@ func Run(ctx context.Context, cfg *config.Config, target string, opts Options) e
 			<-hbDone
 			_ = conn.Close()
 			return nil
+		}
+	}
+}
+
+// Dialed 是已建立并收到 CONNECT 的 koko 连接（尚未发 TERMINAL_INIT）。
+type Dialed struct {
+	Conn   *jumpserver.Conn
+	ID     string // CONNECT 返回的会话 id，上行控制消息携带
+	Target *Target
+}
+
+// Dial 解析目标与账号 → 创建建连 token → 建立 WebSocket → 等待 CONNECT。
+// notice 非 nil 时打印实际使用的账号（默认 os.Stderr 由调用方决定）。
+// 调用方负责 Conn.Close。
+func Dial(ctx context.Context, cfg *config.Config, target, account string, notice io.Writer) (*Dialed, error) {
+	tgt, err := Resolve(ctx, cfg, target, account)
+	if err != nil {
+		return nil, err
+	}
+	if notice == nil {
+		notice = os.Stderr
+	}
+	fmt.Fprintf(notice, "使用账号 %s\n", tgt.Account.Username)
+
+	// 创建建连 token（v3 实测流程：先 POST connection-token 拿 token，
+	// 再以 ?token={id} 建立 WebSocket，见附录 D V3）
+	tok, err := jumpserver.CreateConnectToken(ctx, cfg.Host, cfg.Cookie, cfg.CSRF(), tgt.AssetID, tgt.Account.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 建立 WebSocket（握手携带 Cookie 与 token，设计文档 6.1.2）
+	conn, err := jumpserver.Connect(ctx, cfg.Host, cfg.Cookie, tok.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 等待下行 CONNECT 控制消息（Text JSON 帧），取得会话 id。
+	// 循环跳过可能先到的其他控制消息（如 TERMINAL_SESSION）。
+	for {
+		ev, err := conn.ReadEvent(ctx)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("等待 CONNECT 失败：%w", err)
+		}
+		if ev.Kind == jumpserver.EventControl && ev.Msg.Type == jumpserver.MsgConnect {
+			return &Dialed{Conn: conn, ID: ev.Msg.ID, Target: tgt}, nil
 		}
 	}
 }
