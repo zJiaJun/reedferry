@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -456,84 +457,90 @@ func fakeAPI(t *testing.T, assets string, users string) *httptest.Server {
 	}))
 }
 
-func TestResolveTargetHostname(t *testing.T) {
-	srv := fakeAPI(t,
-		`[{"id":"a1","name":"web-01","title":"203.0.113.1","meta":{"type":"asset","data":{}}},{"id":"a2","name":"db-01","title":"203.0.113.2","meta":{"type":"asset","data":{}}}]`,
-		`{"permed_accounts":[{"id":"u1","username":"root"}]}`)
+const twoAssets = `[{"id":"a1","name":"web-01","title":"203.0.113.1","meta":{"type":"asset","data":{}}},{"id":"a2","name":"db-01","title":"203.0.113.2","meta":{"type":"asset","data":{}}}]`
+
+const twoUsers = `{"permed_accounts":[{"id":"u1","username":"root"},{"id":"u2","username":"ubuntu"}]}`
+
+func TestResolveHostnameAndIP(t *testing.T) {
+	srv := fakeAPI(t, twoAssets, twoUsers)
 	defer srv.Close()
 	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
 
-	tid, uid, err := resolveTarget(context.Background(), cfg, "db-01", "")
-	if err != nil {
-		t.Fatalf("resolveTarget: %v", err)
-	}
-	if tid != "a2" || uid != "u1" {
-		t.Errorf("got tid=%q uid=%q, want a2/u1", tid, uid)
+	for _, target := range []string{"db-01", "203.0.113.2"} {
+		tgt, err := Resolve(context.Background(), cfg, target, "")
+		if err != nil {
+			t.Fatalf("Resolve %s: %v", target, err)
+		}
+		// 未指定账号：取首个授权账号
+		if tgt.AssetID != "a2" || tgt.Hostname != "db-01" || tgt.Address != "203.0.113.2" || tgt.Account.ID != "u1" {
+			t.Errorf("%s: got %+v", target, tgt)
+		}
 	}
 }
 
-// connect 目标按 IP（Address）匹配
-func TestResolveTargetByIP(t *testing.T) {
-	srv := fakeAPI(t,
-		`[{"id":"a1","name":"web-01","title":"203.0.113.1","meta":{"type":"asset","data":{}}},{"id":"a2","name":"db-01","title":"203.0.113.2","meta":{"type":"asset","data":{}}}]`,
-		`{"permed_accounts":[{"id":"u1","username":"root"}]}`)
+// 指定账号：按 username 精确匹配；匹配不到报错并列出可用账号
+func TestResolveAccount(t *testing.T) {
+	srv := fakeAPI(t, twoAssets, twoUsers)
 	defer srv.Close()
 	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
 
-	tid, uid, err := resolveTarget(context.Background(), cfg, "203.0.113.2", "")
+	tgt, err := Resolve(context.Background(), cfg, "web-01", "ubuntu")
 	if err != nil {
-		t.Fatalf("resolveTarget by IP: %v", err)
+		t.Fatal(err)
 	}
-	if tid != "a2" || uid != "u1" {
-		t.Errorf("got tid=%q uid=%q, want a2/u1", tid, uid)
+	if tgt.Account.ID != "u2" || tgt.Account.Username != "ubuntu" {
+		t.Errorf("account: %+v", tgt.Account)
+	}
+	_, err = Resolve(context.Background(), cfg, "web-01", "admin")
+	if !errors.Is(err, ErrAccountNotFound) || !strings.Contains(err.Error(), "root, ubuntu") {
+		t.Errorf("missing account: %v", err)
 	}
 }
 
-// 多个资产同名（或同 IP）：取首个（容错）
-func TestResolveTargetDuplicateTakesFirst(t *testing.T) {
+// 多个资产同名（或同 IP）：报错要求改用 UUID，避免连错机器
+func TestResolveAmbiguous(t *testing.T) {
 	srv := fakeAPI(t,
 		`[{"id":"a1","name":"dup","title":"203.0.113.1","meta":{"type":"asset","data":{}}},{"id":"a2","name":"dup","title":"203.0.113.2","meta":{"type":"asset","data":{}}}]`,
 		`{"permed_accounts":[{"id":"u1","username":"root"}]}`)
 	defer srv.Close()
 	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
 
-	tid, _, err := resolveTarget(context.Background(), cfg, "dup", "")
-	if err != nil {
-		t.Fatalf("resolveTarget: %v", err)
-	}
-	if tid != "a1" {
-		t.Errorf("got tid=%q, want a1 (first match)", tid)
+	_, err := Resolve(context.Background(), cfg, "dup", "")
+	if !errors.Is(err, ErrAssetAmbiguous) || !strings.Contains(err.Error(), "a2") {
+		t.Fatalf("want ambiguous error, got %v", err)
 	}
 }
 
-func TestResolveTargetUUID(t *testing.T) {
-	// UUID 直接作为 target_id，不请求资产列表；系统用户显式指定则完全无 API 调用
-	cfg := &config.Config{Host: "http://127.0.0.1:1", Cookie: "c"}
-	tid, uid, err := resolveTarget(context.Background(), cfg, "11111111-2222-3333-4444-555555555555", "su-9")
+// UUID 直接作为资产 ID，不展开资产树
+func TestResolveUUID(t *testing.T) {
+	srv := fakeAPI(t, `INVALID`, twoUsers)
+	defer srv.Close()
+	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
+	tgt, err := Resolve(context.Background(), cfg, "11111111-2222-3333-4444-555555555555", "ubuntu")
 	if err != nil {
-		t.Fatalf("resolveTarget: %v", err)
+		t.Fatalf("Resolve: %v", err)
 	}
-	if tid != "11111111-2222-3333-4444-555555555555" || uid != "su-9" {
-		t.Errorf("got tid=%q uid=%q", tid, uid)
+	if tgt.AssetID != "11111111-2222-3333-4444-555555555555" || tgt.Account.ID != "u2" {
+		t.Errorf("got %+v", tgt)
 	}
 }
 
-func TestResolveTargetNotFound(t *testing.T) {
+func TestResolveNotFound(t *testing.T) {
 	srv := fakeAPI(t, `[]`, `{"permed_accounts":[]}`)
 	defer srv.Close()
 	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
-	_, _, err := resolveTarget(context.Background(), cfg, "ghost", "")
-	if err == nil || !strings.Contains(err.Error(), "未找到主机") {
+	_, err := Resolve(context.Background(), cfg, "ghost", "")
+	if !errors.Is(err, ErrAssetNotFound) {
 		t.Fatalf("want not-found error, got %v", err)
 	}
 }
 
-func TestResolveTargetNoSystemUser(t *testing.T) {
+func TestResolveNoAccount(t *testing.T) {
 	srv := fakeAPI(t, `[{"id":"a1","name":"web-01","meta":{"type":"asset","data":{}}}]`, `{"permed_accounts":[]}`)
 	defer srv.Close()
 	cfg := &config.Config{Host: srv.URL, Cookie: "c"}
-	_, _, err := resolveTarget(context.Background(), cfg, "web-01", "")
-	if err == nil || !strings.Contains(err.Error(), "没有可用系统用户") {
-		t.Fatalf("want no-system-user error, got %v", err)
+	_, err := Resolve(context.Background(), cfg, "web-01", "")
+	if !errors.Is(err, ErrAccountNotFound) || !strings.Contains(err.Error(), "没有授权账号") {
+		t.Fatalf("want no-account error, got %v", err)
 	}
 }

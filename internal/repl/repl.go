@@ -31,6 +31,7 @@ var errQuit = errors.New("quit")
 // Options 是 REPL 启动选项。
 type Options struct {
 	ConfigPath string // --config；为空按 $REEDFERRY_CONFIG / 默认路径
+	Account    string // --account；为空用配置里的 account，再为空取资产首个授权账号
 }
 
 // REPL 保存交互会话状态：配置、资产列表、过滤关键字与分页位置。
@@ -363,7 +364,7 @@ func (r *REPL) connectAsset(a jumpserver.Asset) error {
 		r.sessMu.Unlock()
 	}()
 
-	err := session.Run(context.Background(), r.cfg, a.ID, session.Options{Input: &chanReader{ch: sessCh}})
+	err := session.Run(context.Background(), r.cfg, a.ID, session.Options{Account: r.account(), Input: &chanReader{ch: sessCh}})
 	if err != nil {
 		if hint := r.authHint(err); hint != "" {
 			err = errors.New(hint)
@@ -373,6 +374,14 @@ func (r *REPL) connectAsset(a jumpserver.Asset) error {
 		fmt.Printf("已断开 %s\n", a.Hostname)
 	}
 	return nil
+}
+
+// account 返回连接使用的账号 username：--account 优先，其次配置里的 account。
+func (r *REPL) account() string {
+	if r.opts.Account != "" {
+		return r.opts.Account
+	}
+	return r.cfg.Account
 }
 
 // cmdHelp 打印全部命令帮助。

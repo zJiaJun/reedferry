@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,10 +43,18 @@ type Terminal interface {
 	WatchSize(fn func(cols, rows int))
 }
 
+// 资产/账号解析错误，调用方可用 errors.Is 区分。
+var (
+	ErrAssetNotFound   = errors.New("未找到资产")
+	ErrAssetAmbiguous  = errors.New("资产匹配到多条")
+	ErrAccountNotFound = errors.New("未找到账号")
+)
+
 // Options 连接选项。
 type Options struct {
 	Debug             bool          // 打印收发消息（stderr）
-	SystemUser        string        // 指定系统用户 ID；空则取资产首个可用系统用户
+	Account           string        // 账号 username（如 ubuntu）；空则取资产首个授权账号
+	Notice            io.Writer     // 连接提示（使用的账号等）；默认 os.Stderr
 	Shell             string        // 终端 shell（预留，纯透传模式不启动本地 shell）
 	Input             io.Reader     // 本地输入；默认 os.Stdin
 	Output            io.Writer     // 本地输出；默认 os.Stdout
@@ -58,11 +67,16 @@ type Options struct {
 // 返回 nil 表示正常退出（远端 shell 退出或本地中断）；非 nil 表示异常断开
 // （Cookie 过期/网络抖动等），由 CLI 层给出退出码与提示。
 func Run(ctx context.Context, cfg *config.Config, target string, opts Options) error {
-	// 解析目标（hostname 或 UUID）与系统用户
-	targetID, sysUserID, err := resolveTarget(ctx, cfg, target, opts.SystemUser)
+	// 解析目标（hostname / IP / UUID）与账号
+	tgt, err := Resolve(ctx, cfg, target, opts.Account)
 	if err != nil {
 		return err
 	}
+	notice := opts.Notice
+	if notice == nil {
+		notice = os.Stderr
+	}
+	fmt.Fprintf(notice, "使用账号 %s\n", tgt.Account.Username)
 
 	// 本地终端：raw mode（非交互场景下由注入的 Input/Output 接管）
 	t := opts.Term
@@ -85,7 +99,7 @@ func Run(ctx context.Context, cfg *config.Config, target string, opts Options) e
 
 	// 创建建连 token（v3 实测流程：先 POST connection-token 拿 token，
 	// 再以 ?token={id} 建立 WebSocket，见附录 D V3）
-	tok, err := jumpserver.CreateConnectToken(ctx, cfg.Host, cfg.Cookie, cfg.CSRF(), targetID, sysUserID)
+	tok, err := jumpserver.CreateConnectToken(ctx, cfg.Host, cfg.Cookie, cfg.CSRF(), tgt.AssetID, tgt.Account.ID)
 	if err != nil {
 		return err
 	}
@@ -294,54 +308,75 @@ func Run(ctx context.Context, cfg *config.Config, target string, opts Options) e
 	}
 }
 
-// resolveTarget 将 connect 参数解析为 target_id 与 system_user_id：
-// UUID 直接使用，否则按 hostname 匹配资产；系统用户未指定时取资产首个。
-func resolveTarget(ctx context.Context, cfg *config.Config, target, sysUserFlag string) (targetID, sysUserID string, err error) {
-	if uuidRe.MatchString(target) {
-		targetID = target
-	} else {
-		targetID, err = findAssetID(ctx, cfg, target)
-		if err != nil {
-			return "", "", err
-		}
-	}
-	if sysUserFlag != "" {
-		return targetID, sysUserFlag, nil
-	}
-	users, err := jumpserver.ListSystemUsers(ctx, cfg.Host, cfg.Cookie, targetID)
-	if err != nil {
-		return "", "", err
-	}
-	if len(users) == 0 {
-		return "", "", fmt.Errorf("资产 %s 没有可用系统用户", targetID)
-	}
-	return targetID, users[0].ID, nil
+// Target 是解析后的连接目标。
+type Target struct {
+	AssetID  string
+	Hostname string // 按名称/IP 解析时填写；按 UUID 连接时为空
+	Address  string
+	Account  jumpserver.SystemUser
 }
 
-// findAssetID 展开资产树得到扁平资产列表，按 hostname 或 IP（Address）精确匹配
-// 返回资产 ID（二选一命中即可）；多个资产同名/IP 时取首个并提示（容错，实际不会发生）。
-func findAssetID(ctx context.Context, cfg *config.Config, target string) (string, error) {
+// Resolve 将目标（hostname / IP / 资产 UUID）解析为资产与账号。
+//
+// 按名称或 IP 精确匹配资产，匹配不到返回 ErrAssetNotFound，匹配到多条返回
+// ErrAssetAmbiguous（避免连错机器）。account 为账号 username：非空时精确匹配，
+// 匹配不到返回 ErrAccountNotFound 并列出可用账号；为空时取首个授权账号。
+func Resolve(ctx context.Context, cfg *config.Config, target, account string) (*Target, error) {
+	t := &Target{}
+	if uuidRe.MatchString(target) {
+		t.AssetID = target
+	} else {
+		a, err := findAsset(ctx, cfg, target)
+		if err != nil {
+			return nil, err
+		}
+		t.AssetID, t.Hostname, t.Address = a.ID, a.Hostname, a.Address
+	}
+	users, err := jumpserver.ListSystemUsers(ctx, cfg.Host, cfg.Cookie, t.AssetID)
+	if err != nil {
+		return nil, err
+	}
+	if len(users) == 0 {
+		return nil, fmt.Errorf("%w：资产 %s 没有授权账号", ErrAccountNotFound, target)
+	}
+	if account == "" {
+		t.Account = users[0]
+		return t, nil
+	}
+	names := make([]string, 0, len(users))
+	for _, u := range users {
+		if u.Username == account {
+			t.Account = u
+			return t, nil
+		}
+		names = append(names, u.Username)
+	}
+	return nil, fmt.Errorf("%w：资产 %s 上没有账号 %s（可用：%s）", ErrAccountNotFound, target, account, strings.Join(names, ", "))
+}
+
+// findAsset 展开资产树得到扁平资产列表，按 hostname 或 IP（Address）精确匹配。
+func findAsset(ctx context.Context, cfg *config.Config, target string) (jumpserver.Asset, error) {
 	assets, err := jumpserver.ListAssets(ctx, cfg.Host, cfg.Cookie)
 	if err != nil {
-		return "", err
+		return jumpserver.Asset{}, err
 	}
-	firstID := ""
-	match := 0
+	var hits []jumpserver.Asset
 	for _, a := range assets {
 		if a.Hostname == target || a.Address == target {
-			match++
-			if firstID == "" {
-				firstID = a.ID
-			}
+			hits = append(hits, a)
 		}
 	}
-	if firstID == "" {
-		return "", fmt.Errorf("未找到主机 %s（可用 `reedferry list` 查看资产）", target)
+	switch len(hits) {
+	case 0:
+		return jumpserver.Asset{}, fmt.Errorf("%w：%s（可用 reedferry list 查看资产）", ErrAssetNotFound, target)
+	case 1:
+		return hits[0], nil
 	}
-	if match > 1 {
-		fmt.Fprintf(os.Stderr, "提示：%s 匹配到 %d 个资产，已取首个（%s）\n", target, match, firstID)
+	desc := make([]string, 0, len(hits))
+	for _, a := range hits {
+		desc = append(desc, fmt.Sprintf("%s %s %s", a.Hostname, a.Address, a.ID))
 	}
-	return firstID, nil
+	return jumpserver.Asset{}, fmt.Errorf("%w：%s 匹配到 %d 个资产，请改用资产 UUID：%s", ErrAssetAmbiguous, target, len(hits), strings.Join(desc, "；"))
 }
 
 // isNormalClose 判断读错误是否为远端正常关闭（关闭帧/无关闭码直接断开）。
