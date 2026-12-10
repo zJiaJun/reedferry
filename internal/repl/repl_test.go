@@ -14,6 +14,21 @@ import (
 	"reedferry/internal/jumpserver"
 )
 
+// TestMain 把 HOME 指到临时目录、清掉配置相关环境变量：用例碰不到真实配置。
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "reedferry-repl-test-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", home)
+	for _, k := range []string{config.EnvPath, "COOKIE_CLOUD_HOST", "COOKIE_CLOUD_UUID", "COOKIE_CLOUD_PASSWORD"} {
+		os.Unsetenv(k)
+	}
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
 // ---------- REPL 辅助 ----------
 
 // newTestREPL 构造带资产的 REPL，connect 注入 mock 记录调用。
@@ -231,7 +246,6 @@ func TestListTriggersFetch(t *testing.T) {
 
 // list 在 Cookie 为空时提示先编辑配置，不发起拉取
 func TestListNoCookie(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
 	r := &REPL{cfg: &config.Config{Host: "http://fake", Cookie: ""}, pageSize: pageSize}
 	if err := r.runCommand("list"); err != nil {
 		t.Fatalf("list without cookie: %v", err)
@@ -295,7 +309,7 @@ func TestFetchAssetsAuthExpired(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "登录态失效（HTTP 302）") {
 		t.Fatalf("want auth expired hint, got %v", err)
 	}
-	if authHint(errors.New("connection refused")) != "" {
+	if r.authHint(errors.New("connection refused")) != "" {
 		t.Error("network error should not produce auth hint")
 	}
 }

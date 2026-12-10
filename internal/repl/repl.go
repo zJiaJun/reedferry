@@ -1,8 +1,8 @@
 // Package repl 实现 reedferry 交互式 REPL：资产列表分页、关键字过滤、
 // 编号直连、直接输入主机名/IP 连接与连接编排（调用 session.Run）。
 //
-// 启动流程：确保配置存在（不存在时自动创建示例模板）→ Cookie 为空提示编辑 →
-// 提示符循环（首次 list 惰性拉取资产）。登录态失效时只提示，不自动登录。
+// 启动流程：读取配置 → 解析登录态（配置 cookie 或 CookieCloud）→ 提示符循环
+// （首次 list 惰性拉取资产）。登录态失效时只提示，不自动登录。
 // REPL 使用正常行输入模式（非 raw mode）；只有连接进入会话时才由 session 切 raw mode。
 package repl
 
@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -29,8 +28,14 @@ const pageSize = 10
 // errQuit 是 REPL 内部退出信号（exit/quit 命令触发）。
 var errQuit = errors.New("quit")
 
+// Options 是 REPL 启动选项。
+type Options struct {
+	ConfigPath string // --config；为空按 $REEDFERRY_CONFIG / 默认路径
+}
+
 // REPL 保存交互会话状态：配置、资产列表、过滤关键字与分页位置。
 type REPL struct {
+	opts     Options
 	cfg      *config.Config
 	assets   []jumpserver.Asset
 	filter   string // 当前过滤关键字（空 = 不过滤）
@@ -47,10 +52,10 @@ type REPL struct {
 	connect func(a jumpserver.Asset) error
 }
 
-// Run 启动交互式 REPL：确保配置 → 显示欢迎与 help → 命令循环。
+// Run 启动交互式 REPL：读取配置并解析登录态 → 显示欢迎与 help → 命令循环。
 // 资产列表不做自动拉取：首次 list 时惰性拉取（KISS）。
-func Run() error {
-	r := &REPL{pageSize: pageSize}
+func Run(opts Options) error {
+	r := &REPL{opts: opts, pageSize: pageSize}
 	if err := r.loadConfig(); err != nil {
 		return err
 	}
@@ -60,17 +65,13 @@ func Run() error {
 }
 
 // authHint 在 401/302/403（登录态失效）时返回处理提示；其他错误返回空串。
-// 不再自动登录：登录态只来自浏览器，由用户在浏览器重新登录后更新。
-func authHint(err error) string {
-	var ae *jumpserver.APIError
-	if !errors.As(err, &ae) {
+// 不自动登录：登录态只来自浏览器，由用户在浏览器重新登录后 reload。
+func (r *REPL) authHint(err error) string {
+	status, ok := jumpserver.AuthExpired(err)
+	if !ok {
 		return ""
 	}
-	switch ae.StatusCode {
-	case http.StatusUnauthorized, http.StatusFound, http.StatusForbidden:
-		return fmt.Sprintf("登录态失效（HTTP %d）：请在浏览器重新登录 JumpServer，更新 Cookie 后输入 reload", ae.StatusCode)
-	}
-	return ""
+	return fmt.Sprintf("登录态失效（HTTP %d）：%s，然后输入 reload", status, r.cfg.ReloginHint())
 }
 
 // printBanner 输出简短欢迎与命令帮助。
@@ -83,15 +84,16 @@ func (r *REPL) printBanner() {
 	r.cmdHelp()
 }
 
-// loadConfig 确保配置存在（缺失时自动创建示例模板）；Cookie 为空时提示编辑或登录。
+// loadConfig 读取配置（缺失或格式错误直接返回错误）并解析登录态；
+// 登录态取不到时只提示，仍进入 REPL，用户处理后可 reload。
 func (r *REPL) loadConfig() error {
-	cfg, err := config.EnsureConfig()
+	cfg, err := config.Load(config.Path(r.opts.ConfigPath))
 	if err != nil {
 		return err
 	}
 	r.cfg = cfg
-	if cfg.Cookie == "" {
-		fmt.Printf("配置文件 %s 中 Cookie 为空：请编辑该文件填入 Cookie（浏览器登录后 F12 → Network → 任选请求 → 复制 Cookie 请求头），然后输入 reload 或重启生效。\n", config.Path())
+	if err := cfg.ResolveCookie(context.Background()); err != nil {
+		fmt.Fprintf(os.Stderr, "获取登录态失败：%v\n处理后输入 reload 重试。\n", err)
 	}
 	return nil
 }
@@ -100,7 +102,7 @@ func (r *REPL) loadConfig() error {
 func (r *REPL) fetchAssets() error {
 	assets, err := jumpserver.ListAssets(context.Background(), r.cfg.Host, r.cfg.Cookie)
 	if err != nil {
-		if hint := authHint(err); hint != "" {
+		if hint := r.authHint(err); hint != "" {
 			return errors.New(hint)
 		}
 		return err
@@ -265,7 +267,7 @@ func (r *REPL) cmdList() {
 	if len(r.assets) == 0 {
 		if err := r.fetchAssets(); err != nil {
 			if r.cfg != nil && r.cfg.Cookie == "" {
-				fmt.Printf("请先编辑 %s 填入 Cookie 后重试\n", config.Path())
+				fmt.Printf("登录态为空：%s，然后输入 reload\n", r.cfg.ReloginHint())
 			} else {
 				fmt.Printf("资产拉取失败：%v（可输入 reload 重试）\n", err)
 			}
@@ -327,8 +329,15 @@ func (r *REPL) cmdConnectTarget(target string) error {
 	return fmt.Errorf("未知命令或未找到资产 %q（输入 help 查看命令）", target)
 }
 
-// cmdReload 重新拉取资产（编辑配置文件后生效）。
+// cmdReload 重新读取配置、重新解析登录态（CookieCloud 重新取数）并拉取资产。
 func (r *REPL) cmdReload() error {
+	r.assets = nil
+	if err := r.loadConfig(); err != nil {
+		return err
+	}
+	if r.cfg.Cookie == "" {
+		return nil // loadConfig 已提示原因
+	}
 	if err := r.fetchAssets(); err != nil {
 		return fmt.Errorf("资产拉取失败：%v", err)
 	}
@@ -356,7 +365,7 @@ func (r *REPL) connectAsset(a jumpserver.Asset) error {
 
 	err := session.Run(context.Background(), r.cfg, a.ID, session.Options{Input: &chanReader{ch: sessCh}})
 	if err != nil {
-		if hint := authHint(err); hint != "" {
+		if hint := r.authHint(err); hint != "" {
 			err = errors.New(hint)
 		}
 		fmt.Printf("连接已断开：%v\n", err)
@@ -375,7 +384,7 @@ func (r *REPL) cmdHelp() {
   /关键字           按主机名/IP 本地过滤（输入 / 清除过滤）
   <编号>           直接连接列表中的资产
   <主机名或IP>      直接输入名称连接
-  reload / r       重新拉取资产（编辑配置文件后生效）
+  reload / r       重新读取配置和登录态（CookieCloud 重新取数），再拉取资产
   help / ?         显示本帮助
   exit / quit      退出（Ctrl-D 同样可退出）
 `)

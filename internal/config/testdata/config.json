@@ -1,0 +1,5 @@
+{
+  "host": "https://jms.example.test",
+  "account": "ubuntu",
+  "cookiecloud_config": "~/cookie-cloud.json"
+}

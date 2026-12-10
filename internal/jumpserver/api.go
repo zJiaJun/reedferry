@@ -112,6 +112,19 @@ var httpClient = &http.Client{
 	},
 }
 
+// AuthExpired 判断错误是否表示登录态失效（302 跳登录页 / 401 / 403），并返回状态码。
+func AuthExpired(err error) (int, bool) {
+	var ae *APIError
+	if !errors.As(err, &ae) {
+		return 0, false
+	}
+	switch ae.StatusCode {
+	case http.StatusFound, http.StatusUnauthorized, http.StatusForbidden:
+		return ae.StatusCode, true
+	}
+	return 0, false
+}
+
 // classifyError 按状态码归类错误，给出可操作提示。
 func classifyError(status int) error {
 	switch status {

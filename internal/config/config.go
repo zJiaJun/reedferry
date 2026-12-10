@@ -1,44 +1,62 @@
-// Package config 管理 ~/.config/reedferry/config.json 的读写（XDG 风格，跨平台统一）。
+// Package config 读取 reedferry 配置并解析 JumpServer 登录态。
 //
-// 配置含 JumpServer 地址与两段会话 Cookie：业务域（jms_sessionid / jms_csrftoken）
-// 与统一认证域（CAS 会话，用于免扫码续期）。文件权限 0600，采用先写临时文件再
-// rename 的原子写，避免写入中断留下半截文件。含会话凭据，勿提交版本库。
+// 配置文件默认 ~/.config/reedferry/config.json，可用 --config 或环境变量
+// REEDFERRY_CONFIG 指定。程序只读配置、从不写配置。
+//
+// 登录态来源：配置里 cookie 有值就直接用；为空时从 CookieCloud 取
+// jms_sessionid / jms_csrftoken（CookieCloud 配置默认 ~/.config/cookie-cloud/config.json，
+// 可用 cookiecloud_config 指定）。从 CookieCloud 取到的 Cookie 只留在内存里。
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"reedferry/internal/cookiecloud"
 )
 
-// ErrNotConfigured 表示配置文件不存在（尚未执行 config init）。
-var ErrNotConfigured = errors.New("reedferry: 未配置，请先运行 `reedferry config init`")
+// EnvPath 是指定配置文件路径的环境变量。
+const EnvPath = "REEDFERRY_CONFIG"
 
-// ExampleHost 是模板配置的占位 JumpServer 地址（开源示例，用户需替换为真实地址）。
-const ExampleHost = "https://your-jumpserver.example.com"
+// CookieNames 是 JumpServer 会话需要的 Cookie（API 用 jms_sessionid 鉴权，
+// connection-token 接口需要 jms_csrftoken 作为 X-CSRFToken）。
+var CookieNames = []string{"jms_sessionid", "jms_csrftoken"}
+
+// 登录态来源（Config.CookieSource）。
+const (
+	SourceConfig      = "config"
+	SourceCookieCloud = "cookiecloud"
+)
+
+// ErrNotConfigured 表示配置文件不存在。
+var ErrNotConfigured = errors.New("未找到配置文件")
+
+// Example 是配置文件示例，用于缺失配置时的提示。
+const Example = `{
+  "host": "https://your-jumpserver.example.com",
+  "account": "ubuntu"
+}`
 
 // Config 是本地配置文件结构。
-//
-// Cookie 为业务域会话（API/WS 使用）；SSOCookie 为统一认证域会话（sso.zxxk.com，
-// 业务会话过期时用于静默换票，免重复扫码）。两者都等价于登录态，0600 存储。
 type Config struct {
-	Host      string `json:"host"`                 // JumpServer 地址，如 https://your-jumpserver.example.com
-	Cookie    string `json:"cookie"`               // 业务域会话 Cookie，如 "jms_sessionid=xxx; jms_csrftoken=yyy"
-	SSOCookie string `json:"sso_cookie,omitempty"` // 统一认证域会话 Cookie（CAS），用于免扫码续期
+	Host              string `json:"host"`                         // JumpServer 地址
+	Account           string `json:"account,omitempty"`            // 默认账号（username），可被 --account 覆盖
+	Cookie            string `json:"cookie,omitempty"`             // 静态 Cookie；为空时从 CookieCloud 取
+	CookieCloudConfig string `json:"cookiecloud_config,omitempty"` // CookieCloud 配置路径；为空用默认路径
+
+	Path         string `json:"-"` // 实际读取的配置文件路径
+	CookieSource string `json:"-"` // 当前 Cookie 的来源：config / cookiecloud
+	staticCookie string // 配置文件里的原始 cookie（ResolveCookie 重新解析时使用）
 }
 
-// pathOverride 仅用于测试重定向配置文件位置；为空时使用默认路径。
-var pathOverride string
-
-// Path 返回配置文件路径：$HOME/.config/reedferry/config.json（XDG 风格）。
-// os.UserHomeDir 失败时 fallback 到 $HOME 环境变量。
-func Path() string {
-	if pathOverride != "" {
-		return pathOverride
-	}
+// DefaultPath 返回默认配置路径 $HOME/.config/reedferry/config.json。
+func DefaultPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.Getenv("HOME")
@@ -46,88 +64,110 @@ func Path() string {
 	return filepath.Join(home, ".config", "reedferry", "config.json")
 }
 
-// Load 读取配置；文件不存在返回 ErrNotConfigured。
-func Load() (*Config, error) {
-	raw, err := os.ReadFile(Path())
+// Path 按优先级返回配置路径：override（--config）> $REEDFERRY_CONFIG > 默认路径。
+func Path(override string) string {
+	if override != "" {
+		return expandHome(override)
+	}
+	if p := os.Getenv(EnvPath); p != "" {
+		return expandHome(p)
+	}
+	return DefaultPath()
+}
+
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[1:])
+		}
+	}
+	return p
+}
+
+// Load 读取并校验配置；文件不存在时返回包装了 ErrNotConfigured 的错误（含示例）。
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, ErrNotConfigured
+			return nil, fmt.Errorf("%w：%s\n请创建该文件（权限 0600），示例：\n%s", ErrNotConfigured, path, Example)
 		}
-		return nil, fmt.Errorf("read config: %w", err)
+		return nil, fmt.Errorf("读取配置失败：%w", err)
 	}
 	var c Config
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+		return nil, fmt.Errorf("解析配置 %s 失败：%w", path, err)
+	}
+	c.Path = path
+	c.Host = strings.TrimSpace(c.Host)
+	if c.Host == "" {
+		return nil, fmt.Errorf("配置 %s 缺少 host", path)
+	}
+	if u, err := url.Parse(c.Host); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, fmt.Errorf("配置 %s 的 host 必须是完整的 http(s) 地址，例如 https://your-jumpserver.example.com", path)
+	}
+	c.Cookie = strings.TrimSpace(c.Cookie)
+	if c.Cookie != "" {
+		// 配置里存了 Cookie：等价于登录态，要求 0600
+		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("配置 %s 含 Cookie，权限必须是 0600：chmod 600 %s", path, path)
+		}
+	}
+	c.staticCookie = c.Cookie
+	if c.CookieCloudConfig != "" {
+		c.CookieCloudConfig = expandHome(c.CookieCloudConfig)
 	}
 	return &c, nil
 }
 
-// Save 以 0600 权限原子写配置：先写同目录临时文件并 fsync，再 rename 覆盖，
-// 保证任何时刻配置目录中只有一个完整文件。
-func Save(c *Config) error {
-	path := Path()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return fmt.Errorf("mkdir config dir: %w", err)
-	}
-	data, err := json.MarshalIndent(c, "", "  ")
+// HostName 返回 JumpServer 地址的主机名（用于匹配 Cookie 域名）。
+func (c *Config) HostName() string {
+	u, err := url.Parse(c.Host)
 	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
+		return ""
 	}
-	data = append(data, '\n')
+	return u.Hostname()
+}
 
-	tmp, err := os.CreateTemp(filepath.Dir(path), "config.json.tmp.*")
+// CookieCloudPath 返回 CookieCloud 配置路径。
+func (c *Config) CookieCloudPath() string {
+	if c.CookieCloudConfig != "" {
+		return c.CookieCloudConfig
+	}
+	return cookiecloud.DefaultConfigPath()
+}
+
+// ResolveCookie 解析登录态并写入 c.Cookie（仅内存）：配置里 cookie 有值就用它，
+// 否则从 CookieCloud 取 jms_sessionid / jms_csrftoken。可重复调用（reload）。
+func (c *Config) ResolveCookie(ctx context.Context) error {
+	if c.staticCookie != "" {
+		c.Cookie = c.staticCookie
+		c.CookieSource = SourceConfig
+		return nil
+	}
+	c.Cookie = ""
+	c.CookieSource = SourceCookieCloud
+	s, err := cookiecloud.LoadSettings(c.CookieCloudPath())
 	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
+		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // rename 成功后为 no-op，失败时清理
-
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("chmod temp config: %w", err)
+	p, err := cookiecloud.Fetch(ctx, s)
+	if err != nil {
+		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write temp config: %w", err)
+	cookie, err := p.Header(c.HostName(), "/", CookieNames...)
+	if err != nil {
+		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("sync temp config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename config: %w", err)
-	}
+	c.Cookie = cookie
 	return nil
 }
 
-// EnsureConfig 确保配置文件存在：已存在则读取返回；不存在则创建示例模板
-// （占位 host + 空 cookie）并返回，引导用户编辑填入真实地址与 Cookie。
-func EnsureConfig() (*Config, error) {
-	cfg, err := Load()
-	if err == nil {
-		return cfg, nil
+// ReloginHint 返回登录态失效时的处理提示（按 Cookie 来源区分）。
+func (c *Config) ReloginHint() string {
+	if c.CookieSource == SourceConfig {
+		return fmt.Sprintf("请在浏览器重新登录 JumpServer，把新的 Cookie 填入 %s", c.Path)
 	}
-	if !errors.Is(err, ErrNotConfigured) {
-		return nil, err
-	}
-	tpl := &Config{Host: ExampleHost, Cookie: ""}
-	if err := Save(tpl); err != nil {
-		return nil, fmt.Errorf("创建示例配置失败：%w", err)
-	}
-	return tpl, nil
-}
-
-// MaskedCookie 返回脱敏后的 Cookie：仅显示前后各 8 字符，中间以省略号代替；
-// 过短的 Cookie 整体打码。用于 `config show` 输出，避免完整凭据泄露到终端。
-func (c *Config) MaskedCookie() string {
-	const edge = 8
-	if len(c.Cookie) <= edge*2 {
-		return "********"
-	}
-	return c.Cookie[:edge] + "..." + c.Cookie[len(c.Cookie)-edge:]
+	return "请在 Chrome 重新登录 JumpServer，并在 CookieCloud 扩展里同步"
 }
 
 // CSRF 返回 Cookie 串中的 jms_csrftoken。

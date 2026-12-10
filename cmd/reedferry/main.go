@@ -13,7 +13,7 @@ import (
 )
 
 func main() {
-	if err := repl.Run(); err != nil {
+	if err := repl.Run(repl.Options{}); err != nil {
 		fmt.Fprintln(os.Stderr, "reedferry:", err)
 		os.Exit(1)
 	}
