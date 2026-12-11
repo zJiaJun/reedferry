@@ -13,7 +13,7 @@ Reedferry 让本地终端借道 Web 通道连接 JumpServer 资产，全程仍�
 ## 特性
 
 - 交互式 REPL：资产列表分页、关键字过滤、编号/主机名/IP 直连
-- 非交互 `exec`：执行一条命令，输出写 stdout，进程退出码等于远端命令退出码；`--json` 输出结构化结果
+- 非交互 `exec`：执行一条命令，输出写 stdout，进程退出码等于远端命令退出码；`--json` 输出结构化结果；`--stream` 实时输出，适合 `tail -f` 等长时间命令
 - `list`：列出有权限的资产（名称、IP、UUID），可输出 JSON
 - 登录态来自浏览器：配置里填 Cookie，或自动从自建 [CookieCloud](https://github.com/easychen/CookieCloud) 取浏览器同步的 Cookie（本机解密，只留在内存）
 - `--account` 按 username 选择资产上的授权账号
@@ -98,7 +98,7 @@ reedferry list [--json] [关键字]
 ### 非交互执行（供 agent 调用）
 
 ```bash
-reedferry exec [--account ubuntu] [--timeout 2m] [--json] [--raw] <资产> -- <命令>
+reedferry exec [--account ubuntu] [--timeout 2m] [--json] [--raw] [--stream] <资产> -- <命令>
 ```
 
 - `<资产>` 可以是名称、IP 或 UUID。名称/IP 需要展开整棵资产树（约数秒），UUID 直接连接更快；名称/IP 匹配到多个资产时报错，要求改用 UUID。
@@ -106,7 +106,7 @@ reedferry exec [--account ubuntu] [--timeout 2m] [--json] [--raw] <资产> -- <�
 - 输出：stdout 为远端输出。远端是 PTY，命令的 stdout 和 stderr 会合并，无法区分。默认清除 ANSI 转义序列和 `\r`，`--raw` 保留。
 - 退出码：远端命令的退出码原样返回；reedferry 自身出错（配置、登录态、连接、超时等）返回 255。
 - 超时：`--timeout` 覆盖连接加执行的总时间（默认 2 分钟，`0` 表示不限）。超时后向远端发送 Ctrl-C 并退出会话，返回已收到的部分输出。
-- 不支持需要交互或全屏界面的命令（vim、top、less、`tail -f` 等），它们会一直等到超时。
+- 不支持需要交互或全屏界面的命令（vim、top、less 等），它们会一直等到超时。`tail -f` 这类不会结束的命令请用下面的 `--stream`。
 
 `--json` 输出单个 JSON 对象：
 
@@ -133,8 +133,40 @@ reedferry exec [--account ubuntu] [--timeout 2m] [--json] [--raw] <资产> -- <�
 | `timeout` | 超时（`output` 为超时前收到的部分） |
 | `interrupted` | 被 Ctrl-C / SIGTERM 中断 |
 | `connect_failed` | 其他连接错误，或远端会话提前结束 |
+| `output_closed` | `--stream` 时下游不再接收输出（如管道被 `head` 关闭） |
 
 实现方式：连接后先关闭回显、颜色和分页，用带随机串的标记确认 shell 就绪，再用 START/END 标记取出命令输出和退出码，最后发送 `exit` 结束会话。命令原样出现在 JumpServer 的命令审计中。
+
+#### 实时输出 `--stream`
+
+盯日志、每隔一段时间产出一批数据的命令用 `--stream`：远端输出一到就写到 stdout，不等命令结束，内存里也不攒输出。退出码、超时、错误处理与普通模式相同。
+
+```bash
+# 盯 10 分钟日志，只看 ERROR（管道里的 grep 要加 --line-buffered，否则会攒满一块才输出）
+reedferry exec --stream --timeout 10m web-01 -- 'tail -f /var/log/app.log | grep --line-buffered ERROR'
+
+# 拿到前 20 行就停：head 关掉管道后，reedferry 向远端发 Ctrl-C 再退出（output_closed，退出码 255）
+reedferry exec --stream --timeout 5m web-01 -- 'tail -f /var/log/app.log' | head -20
+```
+
+与 `--json` 同用时每行一个 JSON 事件（NDJSON）：
+
+```json
+{"type":"start","asset":{"name":"web-01","address":"10.0.0.1","id":"7ea3c36f-..."},"account":"ubuntu","command":"..."}
+{"type":"output","data":"a\n"}
+{"type":"output","data":"b\n"}
+{"type":"end","exit_code":3,"duration_ms":4406}
+```
+
+`start` 在远端开始执行时输出；出错时可能没有 `start`，`end` 的 `exit_code` 为 `null` 并带 `error`。
+
+Agent 用法：Claude Code 用后台方式运行（`run_in_background`），再用 Monitor 或读后台输出看新内容；其他工具可以把输出重定向到文件后增量读取。要停止就结束进程（SIGTERM），reedferry 会先向远端发 Ctrl-C。
+
+注意：
+
+- 一定要设 `--timeout`（如 `10m`～`30m`），不要用 `0`，避免会话一直挂着。
+- 运行期间占用一个 JumpServer 在线会话，终端输出会进入会话录像；刷屏很快的日志先在远端 `grep` 过滤，减少传输量和录像大小。
+- 不要同时开很多个。
 
 ## 工作原理
 

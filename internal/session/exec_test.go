@@ -214,3 +214,116 @@ func TestStripANSI(t *testing.T) {
 		t.Errorf("StripANSI = %q", got)
 	}
 }
+
+// timedWriter 记录每次写入的内容和时间。
+type timedWriter struct {
+	chunks []string
+	at     []time.Time
+	failAt int // >0 时第 failAt 次写入返回错误
+}
+
+func (w *timedWriter) Write(p []byte) (int, error) {
+	if w.failAt > 0 && len(w.chunks)+1 >= w.failAt {
+		return 0, errors.New("broken pipe")
+	}
+	w.chunks = append(w.chunks, string(p))
+	w.at = append(w.at, time.Now())
+	return len(p), nil
+}
+
+// 实时模式：输出边到边写，不等命令结束；退出码照常透传，Output 为空
+func TestExecStream(t *testing.T) {
+	k := &shellKoko{prompt: "$ "}
+	srv := newFakeKoko(t, fakeAssets, fakeUsers, k.handler(t))
+	defer srv.Close()
+
+	w := &timedWriter{}
+	var started *Target
+	opts := fastExecOpts()
+	opts.Stream = w
+	opts.OnStart = func(tg *Target) { started = tg }
+	res, err := Exec(context.Background(), testCfg(srv.URL), "t1", "echo first; sleep 1; printf '\\033[31mred\\033[0m π中\\n'; exit 4", opts)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	end := time.Now()
+	if res.ExitCode != 4 || len(res.Output) != 0 {
+		t.Errorf("rc=%d output=%q", res.ExitCode, res.Output)
+	}
+	if got := strings.Join(w.chunks, ""); got != "first\nred π中\n" {
+		t.Errorf("streamed = %q", got)
+	}
+	if len(w.at) < 2 || end.Sub(w.at[0]) < 700*time.Millisecond {
+		t.Errorf("first chunk should arrive before the command ends: chunks=%q", w.chunks)
+	}
+	if started == nil || started.Hostname != "t1" {
+		t.Errorf("OnStart target = %+v", started)
+	}
+}
+
+// 实时模式超时：已到的输出都已写出，返回 ErrTimeout
+func TestExecStreamTimeout(t *testing.T) {
+	k := &shellKoko{prompt: "$ "}
+	srv := newFakeKoko(t, fakeAssets, fakeUsers, k.handler(t))
+	defer srv.Close()
+
+	w := &timedWriter{}
+	opts := fastExecOpts()
+	opts.Stream = w
+	opts.Timeout = 1500 * time.Millisecond
+	_, err := Exec(context.Background(), testCfg(srv.URL), "t1", "while true; do echo tick; sleep 0.2; done", opts)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("want ErrTimeout, got %v", err)
+	}
+	if got := strings.Join(w.chunks, ""); !strings.HasPrefix(got, "tick\n") || strings.Trim(got, "tick\n") != "" {
+		t.Errorf("streamed = %q", got)
+	}
+	if !strings.Contains(k.sent(), "\x03") {
+		t.Error("timeout should send Ctrl-C")
+	}
+}
+
+// 下游写失败（如管道被 head 关闭）：发 Ctrl-C 结束远端命令，返回 ErrStreamWrite
+func TestExecStreamWriteError(t *testing.T) {
+	k := &shellKoko{prompt: "$ "}
+	srv := newFakeKoko(t, fakeAssets, fakeUsers, k.handler(t))
+	defer srv.Close()
+
+	opts := fastExecOpts()
+	opts.Stream = &timedWriter{failAt: 2}
+	begin := time.Now()
+	_, err := Exec(context.Background(), testCfg(srv.URL), "t1", "while true; do echo tick; sleep 0.2; done", opts)
+	if !errors.Is(err, ErrStreamWrite) {
+		t.Fatalf("want ErrStreamWrite, got %v", err)
+	}
+	if time.Since(begin) > 5*time.Second {
+		t.Error("should stop soon after the write error")
+	}
+	if !strings.Contains(k.sent(), "\x03") {
+		t.Error("write error should send Ctrl-C")
+	}
+}
+
+func TestSafeLen(t *testing.T) {
+	end := []byte("__RF_END_abc__")
+	cases := []struct {
+		in   string
+		raw  bool
+		want int
+	}{
+		{"line\n", false, 5},
+		{"line\n__RF_E", false, 5},              // 标记前缀被拆开
+		{"line\n__RF_END_abc__ rc=1", false, 5}, // 标记到了，退出码没到齐
+		{"line_", false, 4},                     // 结尾的 _ 可能是标记开头
+		{"ok\x1b[3", false, 2},                  // 转义序列没到齐
+		{"ok\x1b[31m", false, 7},                // 完整转义序列
+		{"ok\x1b[3", true, 5},                   // raw 不处理转义序列
+		{"ok\xe4\xb8", false, 2},                // UTF-8 字符没到齐
+		{"ok\xe4\xb8\xad", false, 5},
+	}
+	for _, c := range cases {
+		if got := safeLen([]byte(c.in), end, c.raw); got != c.want {
+			t.Errorf("safeLen(%q, raw=%v) = %d, want %d", c.in, c.raw, got, c.want)
+		}
+	}
+}

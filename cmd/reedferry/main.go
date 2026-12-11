@@ -34,10 +34,12 @@ const usage = `用法：
   reedferry list [--config 路径] [--json] [关键字]
       列出有权限的资产（名称、IP、UUID），关键字按名称/IP 模糊过滤
 
-  reedferry exec [--config 路径] [--account 账号] [--timeout 2m] [--json] [--raw] <资产> -- <命令>
+  reedferry exec [--config 路径] [--account 账号] [--timeout 2m] [--json] [--raw] [--stream] <资产> -- <命令>
       连接资产（名称、IP 或 UUID）执行一条命令后退出：
       stdout 为远端输出（stdout 与 stderr 经 PTY 合并），进程退出码等于远端命令退出码；
       reedferry 自身出错时退出码为 255。--json 输出单个 JSON 对象。
+      --stream 实时输出（适合 tail -f、持续产出数据的命令）：远端输出一到就写出；
+      与 --json 同用时每行一个 JSON 事件（start / output / end）。
 
 配置文件：--config > $REEDFERRY_CONFIG > ~/.config/reedferry/config.json
 登录态：配置里的 cookie；为空时从 CookieCloud（~/.config/cookie-cloud/config.json）取
@@ -103,6 +105,7 @@ const (
 	errTimeout           = "timeout"
 	errInterrupted       = "interrupted"
 	errConnectFailed     = "connect_failed"
+	errOutputClosed      = "output_closed"
 	errUsage             = "usage"
 )
 
@@ -126,6 +129,8 @@ func classify(err error, cfg *config.Config) (typ, msg string) {
 		typ = errTimeout
 	case errors.Is(err, context.Canceled):
 		typ = errInterrupted
+	case errors.Is(err, session.ErrStreamWrite):
+		typ = errOutputClosed
 	case errors.Is(err, session.ErrAssetNotFound):
 		typ = errAssetNotFound
 	case errors.Is(err, session.ErrAssetAmbiguous):
@@ -164,6 +169,7 @@ type execArgs struct {
 	timeout    time.Duration
 	json       bool
 	raw        bool
+	stream     bool
 	target     string
 	command    string
 }
@@ -178,6 +184,7 @@ func parseExecArgs(args []string, stderr io.Writer) (*execArgs, error) {
 	fs.DurationVar(&a.timeout, "timeout", 2*time.Minute, "整体超时（连接 + 执行），0 表示不限")
 	fs.BoolVar(&a.json, "json", false, "输出单个 JSON 对象")
 	fs.BoolVar(&a.raw, "raw", false, "保留 ANSI 转义序列和 \\r")
+	fs.BoolVar(&a.stream, "stream", false, "实时输出；与 --json 同用时输出 JSON 事件流")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -234,6 +241,44 @@ type execJSON struct {
 	Error      *errorJSON `json:"error,omitempty"`
 }
 
+// streamEvent 是 --stream --json 的一行事件：
+//
+//	start  远端开始执行：asset / account / command
+//	output 一段输出：data
+//	end    结束：exit_code（出错时为 null）/ duration_ms / error（见 endEvent）
+type streamEvent struct {
+	Type    string     `json:"type"`
+	Asset   *assetJSON `json:"asset,omitempty"`
+	Account string     `json:"account,omitempty"`
+	Command string     `json:"command,omitempty"`
+	Data    string     `json:"data,omitempty"`
+}
+
+// endEvent 是 --stream --json 的最后一行。
+type endEvent struct {
+	Type       string     `json:"type"`
+	ExitCode   *int       `json:"exit_code"`
+	DurationMs int64      `json:"duration_ms"`
+	Error      *errorJSON `json:"error,omitempty"`
+}
+
+// eventWriter 把每段输出编码成一行 output 事件。
+type eventWriter struct{ enc *json.Encoder }
+
+func (w eventWriter) Write(p []byte) (int, error) {
+	if err := w.enc.Encode(streamEvent{Type: "output", Data: string(p)}); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func targetJSON(t *session.Target) (*assetJSON, string) {
+	if t == nil {
+		return nil, ""
+	}
+	return &assetJSON{Name: t.Hostname, Address: t.Address, ID: t.AssetID}, t.Account.Username
+}
+
 func runExec(args []string, stdout, stderr io.Writer) int {
 	a, err := parseExecArgs(args, stderr)
 	if err != nil {
@@ -248,32 +293,41 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	opts := session.ExecOptions{Timeout: a.timeout, Raw: a.raw, Notice: stderr}
+	if a.json {
+		opts.Notice = io.Discard
+	}
+	if a.stream {
+		// 下游管道关闭（如 | head）时让写出返回错误，由 Exec 打断远端命令后退出，
+		// 而不是被 SIGPIPE 直接杀掉
+		signal.Ignore(syscall.SIGPIPE)
+		if a.json {
+			opts.Stream = eventWriter{enc}
+			opts.OnStart = func(t *session.Target) {
+				asset, account := targetJSON(t)
+				_ = enc.Encode(streamEvent{Type: "start", Asset: asset, Account: account, Command: a.command})
+			}
+		} else {
+			opts.Stream = stdout
+		}
+	}
+
 	start := time.Now()
 	out := execJSON{Command: a.command}
 	var res *session.ExecResult
 	cfg, err := loadConfig(ctx, a.configPath)
 	if err == nil {
-		account := a.account
-		if account == "" {
-			account = cfg.Account
+		opts.Account = a.account
+		if opts.Account == "" {
+			opts.Account = cfg.Account
 		}
-		notice := stderr
-		if a.json {
-			notice = io.Discard
-		}
-		res, err = session.Exec(ctx, cfg, a.target, a.command, session.ExecOptions{
-			Account: account,
-			Timeout: a.timeout,
-			Raw:     a.raw,
-			Notice:  notice,
-		})
+		res, err = session.Exec(ctx, cfg, a.target, a.command, opts)
 	}
 
 	if res != nil {
-		if t := res.Target; t != nil {
-			out.Asset = &assetJSON{Name: t.Hostname, Address: t.Address, ID: t.AssetID}
-			out.Account = t.Account.Username
-		}
+		out.Asset, out.Account = targetJSON(res.Target)
 		out.Output = string(res.Output)
 		if err == nil {
 			rc := res.ExitCode
@@ -290,11 +344,12 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 		code = *out.ExitCode
 	}
 
-	if a.json {
-		enc := json.NewEncoder(stdout)
-		enc.SetEscapeHTML(false)
+	switch {
+	case a.json && a.stream:
+		_ = enc.Encode(endEvent{Type: "end", ExitCode: out.ExitCode, DurationMs: out.DurationMs, Error: out.Error})
+	case a.json:
 		_ = enc.Encode(out)
-	} else {
+	default:
 		_, _ = io.WriteString(stdout, out.Output)
 		if out.Error != nil {
 			fmt.Fprintf(stderr, "reedferry: %s\n", out.Error.Message)

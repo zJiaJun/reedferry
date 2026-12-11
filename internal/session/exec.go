@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"reedferry/internal/config"
 	"reedferry/internal/jumpserver"
@@ -21,6 +22,7 @@ var (
 	ErrTimeout      = errors.New("执行超时")
 	ErrShellClosed  = errors.New("远端会话提前结束")
 	ErrShellNoReady = errors.New("远端 shell 没有就绪")
+	ErrStreamWrite  = errors.New("实时输出写出失败")
 )
 
 // exec 使用的固定终端尺寸：列数足够大，避免远端程序按 80 列截断或折行。
@@ -36,6 +38,13 @@ type ExecOptions struct {
 	Raw     bool          // 保留 ANSI 转义序列和 \r（默认清除）
 	Notice  io.Writer     // 连接提示；默认 os.Stderr
 
+	// Stream 非空时为实时模式：远端输出一到就写入 Stream（已按 Raw 处理），
+	// ExecResult.Output 为空，内存里不攒输出。写入失败（如下游管道已关闭）时
+	// 向远端发 Ctrl-C 并返回 ErrStreamWrite。
+	Stream io.Writer
+	// OnStart 在远端开始执行命令时调用一次（已发出执行命令）。
+	OnStart func(*Target)
+
 	// 以下用于测试调短等待时间；<=0 用默认值。
 	PromptWait        time.Duration // 等远端提示符的最长时间，超时后直接发初始化命令（默认 8s）
 	ReadyRetry        time.Duration // 初始化命令没有回应时的重发间隔（默认 5s）
@@ -46,7 +55,7 @@ type ExecOptions struct {
 type ExecResult struct {
 	Target   *Target
 	ExitCode int    // 远端命令退出码；未拿到（超时/提前结束）时为 -1
-	Output   []byte // 远端输出（stdout 与 stderr 经 PTY 合并）；超时时为已收到的部分
+	Output   []byte // 远端输出（stdout 与 stderr 经 PTY 合并）；超时时为已收到的部分；实时模式为空
 	Duration time.Duration
 }
 
@@ -60,6 +69,41 @@ var ansiRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x
 func StripANSI(b []byte) []byte {
 	b = ansiRe.ReplaceAll(b, nil)
 	return bytes.ReplaceAll(b, []byte("\r"), nil)
+}
+
+// maxEscLen 是末尾未完成转义序列最多暂留的字节数；更长的视为普通内容直接写出。
+const maxEscLen = 256
+
+// safeLen 返回 b 中可以立即写出的前缀长度：END 标记、末尾不完整的转义序列
+// 和 UTF-8 字符可能被拆在两个数据包里，这些尾巴先留着，等下一包到了再判断。
+func safeLen(b, endMark []byte, raw bool) int {
+	n := len(b)
+	if i := bytes.Index(b, endMark); i >= 0 {
+		n = i // 标记已到，退出码还没到齐
+	} else {
+		for k := min(len(endMark)-1, n); k > 0; k-- {
+			if bytes.HasSuffix(b, endMark[:k]) {
+				n -= k
+				break
+			}
+		}
+	}
+	if !raw {
+		if i := bytes.LastIndexByte(b[:n], 0x1b); i >= 0 && n-i <= maxEscLen {
+			if loc := ansiRe.FindIndex(b[i:n]); loc == nil || loc[0] != 0 {
+				n = i
+			}
+		}
+	}
+	for k := 1; k <= utf8.UTFMax-1 && k <= n; k++ {
+		if utf8.RuneStart(b[n-k]) {
+			if !utf8.FullRune(b[n-k : n]) {
+				n -= k
+			}
+			break
+		}
+	}
+	return n
 }
 
 // execScript 生成初始化命令与执行命令。标记都用 printf 的 %s 拼出来，
@@ -181,33 +225,48 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 		phaseRun           // 已发执行命令，等 END
 	)
 	var (
-		buf       []byte // 连接以来的全部下行字节
+		buf       []byte // 下行字节：START 之前是连接以来的全部内容，之后只留还没写出的部分
 		phase     = phasePrompt
 		connected = time.Now()
 		lastSetup time.Time
-		outStart  = -1 // START 标记之后的位置
+		started   bool // 已收到 START 标记
 		readyMark = []byte(sc.marker("READY"))
 		startMark = []byte(sc.marker("START"))
-		endRe     = regexp.MustCompile(regexp.QuoteMeta(sc.marker("END")) + ` rc=(\d+)`)
+		endMark   = []byte(sc.marker("END"))
+		endRe     = regexp.MustCompile(regexp.QuoteMeta(sc.marker("END")) + ` rc=(\d+)\r?\n`)
 		ticker    = time.NewTicker(100 * time.Millisecond)
 		hbTicker  = time.NewTicker(heartbeat)
+		streamErr error
 	)
 	defer ticker.Stop()
 	defer hbTicker.Stop()
 
-	clean := func(b []byte) []byte {
+	// emit 把一段输出交给 Stream 或攒进 res.Output。
+	emit := func(b []byte) {
+		if len(b) == 0 || streamErr != nil {
+			return
+		}
 		b = append([]byte(nil), b...)
-		if opts.Raw {
-			return b
+		if !opts.Raw {
+			b = StripANSI(b)
 		}
-		return StripANSI(b)
+		if opts.Stream == nil {
+			res.Output = append(res.Output, b...)
+			return
+		}
+		if len(b) == 0 {
+			return
+		}
+		if _, err := opts.Stream.Write(b); err != nil {
+			streamErr = fmt.Errorf("%w：%w", ErrStreamWrite, err)
+		}
 	}
-	// partialOut 返回 START 标记之后已收到的输出（超时/提前结束时使用）。
-	partialOut := func() []byte {
-		if outStart < 0 {
-			return nil
+	// flushRest 写出暂留的尾巴（超时/提前结束时使用）。
+	flushRest := func() {
+		if started {
+			emit(buf)
+			buf = nil
 		}
-		return clean(buf[outStart:])
 	}
 
 	sendSetup := func() error {
@@ -232,22 +291,33 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 		case phaseReady:
 			if bytes.Contains(buf, readyMark) {
 				phase = phaseRun
-				return false, send(sc.command(command))
+				if err := send(sc.command(command)); err != nil {
+					return false, err
+				}
+				if opts.OnStart != nil {
+					opts.OnStart(res.Target)
+				}
 			}
 		case phaseRun:
-			if outStart < 0 {
-				if i := bytes.Index(buf, startMark); i >= 0 {
-					outStart = i + len(startMark)
+			if !started {
+				i := bytes.Index(buf, startMark)
+				if i < 0 {
+					return false, nil
 				}
+				buf = buf[i+len(startMark):]
+				started = true
 			}
-			if outStart >= 0 {
-				if m := endRe.FindSubmatchIndex(buf[outStart:]); m != nil {
-					rc, _ := strconv.Atoi(string(buf[outStart+m[2] : outStart+m[3]]))
-					res.ExitCode = rc
-					res.Output = clean(buf[outStart : outStart+m[0]])
-					return true, nil
-				}
+			if m := endRe.FindSubmatchIndex(buf); m != nil {
+				rc, _ := strconv.Atoi(string(buf[m[2]:m[3]]))
+				res.ExitCode = rc
+				emit(buf[:m[0]])
+				buf = nil
+				return true, streamErr
 			}
+			n := safeLen(buf, endMark, opts.Raw)
+			emit(buf[:n])
+			buf = buf[n:]
+			return false, streamErr
 		}
 		return false, nil
 	}
@@ -261,7 +331,10 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 		select {
 		case r, ok := <-readCh:
 			if !ok || r.err != nil || r.closed {
-				res.Output = partialOut()
+				flushRest()
+				if streamErr != nil {
+					return finish(streamErr)
+				}
 				if phase == phasePrompt || phase == phaseReady {
 					msg := bytes.TrimSpace(StripANSI(buf))
 					if len(msg) > 500 {
@@ -273,6 +346,12 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 			}
 			buf = append(buf, r.data...)
 			done, err := advance()
+			if streamErr != nil {
+				// 下游不再接收（如管道被 head 关掉）：打断远端命令并退出会话
+				_ = send("\x03")
+				_ = send("exit\n")
+				return finish(streamErr)
+			}
 			if err != nil {
 				return finish(err)
 			}
@@ -311,14 +390,14 @@ func Exec(ctx context.Context, cfg *config.Config, target, command string, opts 
 			// 超时或被中断：先 Ctrl-C 打断远端命令，再退出会话
 			_ = send("\x03")
 			_ = send("exit\n")
-			res.Output = partialOut()
+			flushRest()
 			if phase != phaseRun {
 				return finish(fmt.Errorf("%w：%w", ErrShellNoReady, ctxErr(ctx, ctx.Err())))
 			}
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return finish(fmt.Errorf("%w：已向远端发送 Ctrl-C，输出为超时前收到的部分", ErrTimeout))
 			}
-			return finish(ctx.Err())
+			return finish(fmt.Errorf("已中断，已向远端发送 Ctrl-C（%w）", ctx.Err()))
 		}
 	}
 }
